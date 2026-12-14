@@ -1,0 +1,65 @@
+---
+title: Connect to OpenRouter
+description: "Use one OpenRouter key for hybrid-search rerank (Voyage, Cohere, Qwen3, Jev) and, optionally, for embeddings."
+---
+
+[OpenRouter](https://openrouter.ai) serves models from many vendors behind one API key. The server can use it for rerank, for embeddings, or for both. The chat API (`POST /chat`) does not use OpenRouter; it calls OpenAI with `OPENAI_API_KEY`.
+
+Create a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) and add it to the server's env file:
+
+```bash
+# /etc/amperstand/env
+OPENROUTER_API_KEY=<key>
+```
+
+## Rerank
+
+Try candidate models with the one key before choosing:
+
+```bash
+amperstand-admin rerank-check \
+  openrouter:voyageai/rerank-3 \
+  openrouter:cohere/rerank-4-pro \
+  openrouter:qwen/qwen3-reranker-8b \
+  openrouter:typesafe/jev-1.14
+```
+
+Add `--query "<a question your vault should answer>"` to compare the models on your own documents. See [Test before switching](/rerank#test-before-switching) for what the check prints.
+
+Then set the model you picked and restart:
+
+```bash
+# /etc/amperstand/env
+AMPERSTAND_RERANK_PROVIDER=openrouter
+AMPERSTAND_RERANK_MODEL=voyageai/rerank-3
+```
+
+```bash
+sudo systemctl restart amperstand-server
+```
+
+`AMPERSTAND_RERANK_MODEL` takes any rerank model ID from [OpenRouter's rerank models](https://openrouter.ai/models?output_modalities=rerank), and TypeSafe's Jev (`typesafe/jev-1.14`, or `~typesafe/jev-latest` for the newest release). If OpenRouter reports that a model is not found, copy the exact ID from its model page. Other rerank settings and failure behavior are on [Rerank providers](/rerank).
+
+## Embeddings
+
+OpenRouter's embeddings API is OpenAI-compatible, so it uses the `openai_compatible` embedding provider:
+
+```bash
+# /etc/amperstand/env
+AMPERSTAND_EMBED_PROVIDER=openai_compatible
+AMPERSTAND_EMBED_BASE_URL=https://openrouter.ai/api/v1
+AMPERSTAND_EMBED_MODEL=openai/text-embedding-3-small
+AMPERSTAND_EMBED_API_KEY=<key>
+AMPERSTAND_EMBED_DIM=512
+AMPERSTAND_EMBED_REQUEST_DIM=1
+```
+
+- `AMPERSTAND_EMBED_API_KEY` is required. This provider falls back to `OPENAI_API_KEY`, not `OPENROUTER_API_KEY`.
+- `AMPERSTAND_EMBED_REQUEST_DIM=1` asks OpenRouter for vectors of size `AMPERSTAND_EMBED_DIM`. For a model that returns one fixed size, set `AMPERSTAND_EMBED_DIM` to that size and `AMPERSTAND_EMBED_REQUEST_DIM=0`.
+
+The vector index records the provider and model it was built with. After a change, semantic and hybrid search answer `503 vec_index_model_mismatch` until every section is re-embedded:
+
+```bash
+amperstand-admin vec-rebuild --force
+sudo systemctl restart amperstand-server
+```

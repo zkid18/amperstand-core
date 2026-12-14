@@ -90,6 +90,16 @@ amperstand-admin vec-rebuild --dry-run    # show what would be embedded; no API 
 
 Requires `OPENAI_API_KEY` to be set in the env file. Costs ~$0.02 per 1,000 docs at `text-embedding-3-small` rates.
 
+### `rerank-check` — test rerank providers
+
+```bash
+amperstand-admin rerank-check                                    # the configured reranker
+amperstand-admin rerank-check voyage:rerank-3 openrouter:typesafe/jev-1.14
+amperstand-admin rerank-check --query "<question>" voyage:rerank-3  # on the vault's keyword hits
+```
+
+Calls each reranker, given as `provider[:model]`, and reports whether it works and how it orders a known probe. Exit code `1` when any reranker fails. See [Rerank providers](/rerank#test-before-switching).
+
 ### `integrity` — verify the vault is consistent
 
 Walks every doc, checks it parses, IDs match the `.store/by-id/` symlink tree, the `meta.db` row resolves.

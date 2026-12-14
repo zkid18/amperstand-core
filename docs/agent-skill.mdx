@@ -16,7 +16,7 @@ The full source is below. Copy-paste it into a file in your Claude config; no gi
 5. Invoke with `/vault-research <topic>`.
 
 <Warning>
-**Rerank uses an LLM.** When you set `rerank=true` (the skill's default), your query plus the top retrieved passages are sent to OpenAI's `gpt-4o-mini` via your server's `OPENAI_API_KEY`. For confidential corpora (embargoed research, due-diligence work), set `rerank=false` in the skill's curl bodies. The fused BM25 + vector ranking still works; you just lose the LLM re-sort pass.
+**Rerank sends passages to a model provider.** When you set `rerank=true` (the skill's default), your query plus the top retrieved passages are sent to the server's [rerank provider](/rerank), OpenAI's `gpt-4o-mini` unless configured otherwise. For confidential corpora (embargoed research, due-diligence work), set `rerank=false` in the skill's curl bodies. The fused BM25 + vector ranking still works; you just lose the re-sort pass.
 
 **And separately** — embedding generation at *capture time* also sends doc bodies to OpenAI. That's irreversible: once the body went out, you can't un-send it. If your corpus is fully confidential, disable embeddings on the server entirely (unset `OPENAI_API_KEY`) and run keyword-only search. See [the server's OpenAI dependency table](/quickstart#what-this-server-depends-on-read-first) for the full data-flow picture.
 </Warning>

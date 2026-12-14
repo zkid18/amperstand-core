@@ -116,12 +116,12 @@ All variables are read at process start (server) or at command start
 
 | Variable | Values / default | Meaning |
 |---|---|---|
-| `AMPERSTAND_RERANK_KIND` | `llm` (default), `cross_encoder`, `none` | The kind of reranker. `none` makes `rerank=true` requests answer 503 `rerank_unavailable`. |
+| `AMPERSTAND_RERANK_KIND` | `llm`, `cross_encoder`, `none`; optional | The kind of reranker. Follows from `AMPERSTAND_RERANK_PROVIDER` when unset (`llm` when neither is set). `none` makes `rerank=true` requests answer 503 `rerank_unavailable`. |
 | `AMPERSTAND_RERANK_ENABLED` | `1` (default) / `0` | Existing kill switch; `0` behaves like `none`. |
-| `AMPERSTAND_RERANK_PROVIDER` | llm: `openai` (default), `openai_compatible`; cross_encoder: `tei` (default), `infinity`, `cohere`, `jina`, `voyage`, `onnx` | Which API shape / host. |
-| `AMPERSTAND_RERANK_MODEL` | llm default `gpt-4o-mini`; required for `cohere`/`jina`/`voyage`; optional for `infinity`; ignored by `tei` | Model name. |
-| `AMPERSTAND_RERANK_BASE_URL` | URL | Required for `openai_compatible`, `tei`, `infinity` (…`/rerank` is appended). Optional override for the vendors. |
-| `AMPERSTAND_RERANK_API_KEY` | secret | Falls back to `OPENAI_API_KEY`, `COHERE_API_KEY`, `JINA_API_KEY`, `VOYAGE_API_KEY`. |
+| `AMPERSTAND_RERANK_PROVIDER` | llm: `openai` (default), `openai_compatible`; cross_encoder: `openrouter`, `voyage`, `cohere`, `jina`, `fireworks`, `deepinfra`, `typesafe`, `tei`, `infinity`, `cohere_compatible`, `onnx` | Which API. The full table with key variables is in `docs/rerank.mdx`. |
+| `AMPERSTAND_RERANK_MODEL` | llm default `gpt-4o-mini`; `typesafe` default `jev-latest`; required for the vendors and routers; optional for `infinity`/`cohere_compatible`; ignored by `tei` | Model name. |
+| `AMPERSTAND_RERANK_BASE_URL` | URL | Required for `openai_compatible`, `tei`, `infinity`, `cohere_compatible` (…`/rerank` is appended). Optional override for the vendors and routers. |
+| `AMPERSTAND_RERANK_API_KEY` | secret | Falls back to the provider's own variable: `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `VOYAGE_API_KEY`, `COHERE_API_KEY`, `JINA_API_KEY`, `FIREWORKS_API_KEY`, `DEEPINFRA_API_KEY`, `TYPESAFE_API_KEY`. |
 | `AMPERSTAND_RERANK_MAX_CHARS` | default `600` | Passage cap sent per candidate (unchanged). |
 | `AMPERSTAND_RERANK_MAX_CANDIDATES` | default `30` | How many of the top fused candidates are re-scored, whatever `limit` is. Rerank cost is linear in it (~0.4 s per passage for in-process ONNX on the 1 vCPU droplet). Results past it keep their fused order and `meta.warnings` says so. |
 | `AMPERSTAND_RERANK_TIMEOUT_S` | default `20` | HTTP timeout. |

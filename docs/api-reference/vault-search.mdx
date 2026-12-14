@@ -86,10 +86,10 @@ curl -X POST http://localhost:8765/vault/search/hybrid \
     -d '{"q":"that post about why chips take so long", "rerank":true, "limit":10}'
 ```
 
-Without `rerank`, returns in ~100ms. With rerank, 1–3s depending on LLM round-trip.
+Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports.
 
 <Note>
-Rerank uses the same `OPENAI_API_KEY` as the embedding step. If unset, the request returns the fused results without rerank (no error). The rerank model defaults to `gpt-4o-mini` and can be overridden with `AMPERSTAND_RERANK_MODEL` — see [Configuration](/configuration).
+Rerank runs on the server's configured provider; see [Rerank providers](/rerank). When no provider is usable, `"rerank": true` requests get a `503` naming the reason; send `"rerank": false` for the fused results.
 </Note>
 
 ## Picking a mode
