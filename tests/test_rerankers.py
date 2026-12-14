@@ -248,3 +248,120 @@ def test_factory_kinds(monkeypatch) -> None:
     assert isinstance(ce, HTTPCrossEncoderReranker) and ce.provider == "tei"
     monkeypatch.setenv("AMPERSTAND_RERANK_ENABLED", "0")
     assert isinstance(build_reranker_from_env({"OPENAI_API_KEY": "sk"}), NoReranker)
+
+
+# ── provider table: routers, DeepInfra, decision models ──────────────
+
+
+def test_openrouter_uses_cohere_shape_and_its_own_key() -> None:
+    def handler(r, b):
+        assert b["model"] == "voyageai/rerank-3" and b["top_n"] == 4
+        return httpx.Response(200, json={"results": [{"index": 2, "relevance_score": 0.7,
+                                                      "document": {"text": "..."}}]})
+
+    t, seen = _transport(handler)
+    rr = build_reranker_from_env({"AMPERSTAND_RERANK_PROVIDER": "openrouter",
+                                  "AMPERSTAND_RERANK_MODEL": "voyageai/rerank-3",
+                                  "OPENROUTER_API_KEY": "or-key"}, transport=t)
+    assert rr.kind == "cross_encoder"  # inferred: no AMPERSTAND_RERANK_KIND set
+    out = rr.rerank("q", _cands(), _lookup, limit=2)
+    assert [r.doc_id for r in out.results] == ["d2", "d0"]
+    assert str(seen[0].url) == "https://openrouter.ai/api/v1/rerank"
+    assert seen[0].headers["authorization"] == "Bearer or-key"
+
+
+def test_fireworks_url() -> None:
+    t, seen = _transport(lambda r, b: httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 1}]}))
+    rr = build_reranker_from_env({"AMPERSTAND_RERANK_PROVIDER": "fireworks",
+                                  "AMPERSTAND_RERANK_MODEL": "fireworks/qwen3-reranker-8b",
+                                  "FIREWORKS_API_KEY": "fw"}, transport=t)
+    assert rr.rerank("q", _cands(), _lookup).applied
+    assert str(seen[0].url) == "https://api.fireworks.ai/inference/v1/rerank"
+
+
+def test_cohere_compatible_needs_only_a_base_url() -> None:
+    t, seen = _transport(lambda r, b: httpx.Response(200, json={"results": [{"index": 1, "relevance_score": 2}]}))
+    rr = build_reranker_from_env({"AMPERSTAND_RERANK_PROVIDER": "cohere-compatible",
+                                  "AMPERSTAND_RERANK_BASE_URL": "http://10.0.0.5:8000/v1/",
+                                  "AMPERSTAND_RERANK_MODEL": "Qwen/Qwen3-Reranker-8B"}, transport=t)
+    assert rr.rerank("q", _cands(), _lookup, limit=1).results[0].doc_id == "d1"
+    assert str(seen[0].url) == "http://10.0.0.5:8000/v1/rerank"
+    assert "authorization" not in seen[0].headers
+
+
+def test_deepinfra_shape_posts_to_model_path_and_reads_positional_scores() -> None:
+    def handler(r, b):
+        assert b == {"queries": ["q"], "documents": b["documents"]} and len(b["documents"]) == 4
+        return httpx.Response(200, json={"scores": [0.1, 0.2, 0.9, 0.05]})
+
+    t, seen = _transport(handler)
+    rr = HTTPCrossEncoderReranker(provider="deepinfra", api_key="di", model="Qwen/Qwen3-Reranker-8B",
+                                  transport=t)
+    out = rr.rerank("q", _cands(), _lookup, limit=4)
+    assert [r.doc_id for r in out.results] == ["d2", "d1", "d0", "d3"]
+    assert str(seen[0].url) == "https://api.deepinfra.com/v1/inference/Qwen/Qwen3-Reranker-8B"
+
+
+def _systemone_handler(r, b):
+    # Jev: one noul question per passage, all against one shared state.
+    assert set(b["state"]) == {"query", "passages"} and b["state"]["query"] == "q"
+    assert set(b["questions"]) == set(b["state"]["passages"]) == {"p00", "p01", "p02", "p03"}
+    q = b["questions"]["p02"]
+    assert q["type"] == "noul" and "p02" in q["instructions"] and set(q["criteria"]) == {"true", "false"}
+    return httpx.Response(200, json={"model": "jev-1.14.0", "answers": {
+        "p00": {"type": "noul", "noul": 0.2}, "p01": {"type": "noul", "noul": 0.05},
+        "p02": {"type": "noul", "noul": 0.97}, "p03": {"type": "noul", "noul": 0.4},
+    }, "usage": {"input_tokens": 900, "output_tokens": 40}})
+
+
+def test_typesafe_jev_scores_one_noul_per_passage() -> None:
+    t, seen = _transport(_systemone_handler)
+    rr = build_reranker_from_env({"AMPERSTAND_RERANK_PROVIDER": "typesafe",
+                                  "TYPESAFE_API_KEY": "ts"}, transport=t)
+    assert rr.model == "jev-latest"  # host default when no model is set
+    out = rr.rerank("q", _cands(), _lookup, limit=4)
+    assert [r.doc_id for r in out.results] == ["d2", "d3", "d0", "d1"]
+    assert str(seen[0].url) == "https://api.typesafe.ai/v1/systemone"
+    assert json.loads(seen[0].content)["model"] == "jev-latest"
+
+
+def test_openrouter_routes_typesafe_models_to_systemone() -> None:
+    t, seen = _transport(_systemone_handler)
+    rr = build_reranker_from_env({"AMPERSTAND_RERANK_PROVIDER": "openrouter",
+                                  "AMPERSTAND_RERANK_MODEL": "~typesafe/jev-latest",
+                                  "OPENROUTER_API_KEY": "or"}, transport=t)
+    assert rr.describe()["shape"] == "systemone"
+    assert rr.rerank("q", _cands(), _lookup, limit=1).results[0].doc_id == "d2"
+    assert str(seen[0].url) == "https://openrouter.ai/api/v1/systemone"
+
+
+def test_error_body_and_bad_indexes() -> None:
+    t, _ = _transport(lambda r, b: httpx.Response(200, json={"error": {"message": "model not found"}}))
+    rr = HTTPCrossEncoderReranker(provider="openrouter", api_key="k", model="nope", transport=t)
+    out = rr.rerank("q", _cands(), _lookup)
+    assert not out.applied and "model not found" in (out.error or "")
+    # an index outside the candidate list is ignored, not an IndexError
+    t, _ = _transport(lambda r, b: httpx.Response(200, json={"results": [{"index": 9, "relevance_score": 1},
+                                                                         {"index": 1, "relevance_score": 0.5}]}))
+    rr = HTTPCrossEncoderReranker(provider="infinity", base_url="http://h", transport=t)
+    assert rr.rerank("q", _cands(), _lookup, limit=1).results[0].doc_id == "d1"
+
+
+def test_kind_follows_provider_and_keys_fall_back_per_host(monkeypatch) -> None:
+    monkeypatch.delenv("AMPERSTAND_RERANK_ENABLED", raising=False)
+    cases = {
+        "voyage": "VOYAGE_API_KEY", "cohere": "COHERE_API_KEY", "jina": "JINA_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY", "fireworks": "FIREWORKS_API_KEY",
+        "deepinfra": "DEEPINFRA_API_KEY", "typesafe": "TYPESAFE_API_KEY",
+    }
+    for provider, key_env in cases.items():
+        cfg = rerank_config_from_env({"AMPERSTAND_RERANK_PROVIDER": provider, key_env: "k-" + provider})
+        assert (cfg.kind, cfg.api_key) == ("cross_encoder", "k-" + provider)
+    assert rerank_config_from_env({"AMPERSTAND_RERANK_PROVIDER": "openai_compatible"}).kind == "llm"
+    assert rerank_config_from_env({"AMPERSTAND_RERANK_PROVIDER": "none"}).kind == "none"
+    assert rerank_config_from_env({}).kind == "llm"  # nothing set: unchanged default
+    with pytest.raises(RerankError, match="not one of"):
+        rerank_config_from_env({"AMPERSTAND_RERANK_PROVIDER": "bogus"})
+    # an explicit KIND still wins and is still validated against the provider
+    with pytest.raises(RerankError):
+        rerank_config_from_env({"AMPERSTAND_RERANK_KIND": "llm", "AMPERSTAND_RERANK_PROVIDER": "voyage"})

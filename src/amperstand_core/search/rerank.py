@@ -5,26 +5,32 @@ sees the query and each passage together and reorders them. Three kinds:
 
   llm            the original grader: a chat model (gpt-4o-mini by default,
                  or any OpenAI-compatible chat endpoint) rates every passage
-                 0-10 in one JSON-mode call. ~$0.001/query.
-  cross_encoder  a scoring model behind an HTTP `/rerank` API — a TEI or
-                 Infinity sidecar serving mmarco-mMiniLMv2 ("Nearby"), or a
-                 vendor API: Cohere, Jina, Voyage ("BYOK") — or an in-process
-                 ONNX cross-encoder (optional extra).
+                 0-10 in one JSON-mode call.
+  cross_encoder  a scoring model behind an API: a TEI or Infinity sidecar, a
+                 vendor rerank API (Voyage, Cohere, Jina), a router that
+                 serves many of them behind one key (OpenRouter, Fireworks,
+                 DeepInfra), a decision model scored yes/no per passage
+                 (TypeSafe Jev), or an in-process ONNX cross-encoder.
   none           rerank is not offered; requests that ask for it get a 503.
+
+Every API host is one row in RERANK_HOSTS: its request format, default
+URL and key variable. Supporting another host that speaks a known format
+is one new row.
 
 Failure policy is explicit: `soft` (default) returns the fused order and
 flags `rerank_applied=false` in the response meta; `hard` raises so the
 API answers 503. Neither is silent.
 
 Configuration (env):
-  AMPERSTAND_RERANK_KIND        llm (default) | cross_encoder | none
-  AMPERSTAND_RERANK_ENABLED     kill switch (0 → behaves like none)
   AMPERSTAND_RERANK_PROVIDER    llm: openai (default) | openai_compatible
-                                cross_encoder: tei | infinity | cohere | jina | voyage | onnx
+                                cross_encoder: any key of RERANK_HOSTS | onnx
   AMPERSTAND_RERANK_MODEL       chat model (llm, default gpt-4o-mini) or rerank model
-  AMPERSTAND_RERANK_BASE_URL    endpoint host (required for openai_compatible / tei / infinity)
-  AMPERSTAND_RERANK_API_KEY     key; falls back to OPENAI_API_KEY / COHERE_API_KEY /
-                                JINA_API_KEY / VOYAGE_API_KEY
+  AMPERSTAND_RERANK_KIND        llm | cross_encoder | none; optional, follows
+                                from the provider when unset
+  AMPERSTAND_RERANK_ENABLED     kill switch (0 → behaves like none)
+  AMPERSTAND_RERANK_BASE_URL    endpoint host; required for hosts without a default URL
+  AMPERSTAND_RERANK_API_KEY     key; falls back to the host's own variable
+                                (OPENROUTER_API_KEY, VOYAGE_API_KEY, ...)
   AMPERSTAND_RERANK_MAX_CHARS   passage cap sent to the reranker (default 600)
   AMPERSTAND_RERANK_MAX_CANDIDATES  how many of the top fused candidates are
                                 re-scored, whatever `limit` is (default 30)
@@ -67,12 +73,74 @@ RERANK_MAX_CHARS = 600
 RERANK_MAX_CANDIDATES = 30
 
 KINDS = ("llm", "cross_encoder", "none")
-CROSS_ENCODER_PROVIDERS = ("tei", "infinity", "cohere", "jina", "voyage", "onnx")
 LLM_PROVIDERS = ("openai", "openai_compatible")
 
-COHERE_RERANK_URL = "https://api.cohere.com/v2"
-JINA_RERANK_URL = "https://api.jina.ai/v1"
-VOYAGE_RERANK_URL = "https://api.voyageai.com/v1"
+
+@dataclass(frozen=True)
+class RerankHost:
+    """One rerank API: how it is called, where it lives, which key it takes.
+
+    `shape` names the request/response format (see HTTPCrossEncoderReranker).
+    A host without `base_url` needs AMPERSTAND_RERANK_BASE_URL.
+    """
+
+    shape: str
+    base_url: str | None = None
+    key_env: str | None = None
+    needs_key: bool = False
+    needs_model: bool = False
+    default_model: str | None = None
+
+
+RERANK_HOSTS: dict[str, RerankHost] = {
+    # Self-hosted servers: point AMPERSTAND_RERANK_BASE_URL at them.
+    "tei": RerankHost("tei"),
+    "infinity": RerankHost("cohere"),
+    # Any server with a Cohere-style POST /rerank: vLLM, LiteLLM proxy,
+    # SiliconFlow, Together, a self-hosted Qwen3-Reranker, ...
+    "cohere_compatible": RerankHost("cohere"),
+    # Vendor rerank APIs.
+    "voyage": RerankHost("voyage", "https://api.voyageai.com/v1", "VOYAGE_API_KEY",
+                         needs_key=True, needs_model=True),
+    "cohere": RerankHost("cohere", "https://api.cohere.com/v2", "COHERE_API_KEY",
+                         needs_key=True, needs_model=True),
+    "jina": RerankHost("cohere", "https://api.jina.ai/v1", "JINA_API_KEY",
+                       needs_key=True, needs_model=True),
+    # Routers that serve several vendors' rerankers behind one key.
+    "openrouter": RerankHost("cohere", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY",
+                             needs_key=True, needs_model=True),
+    "fireworks": RerankHost("cohere", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY",
+                            needs_key=True, needs_model=True),
+    "deepinfra": RerankHost("deepinfra", "https://api.deepinfra.com/v1/inference",
+                            "DEEPINFRA_API_KEY", needs_key=True, needs_model=True),
+    # Decision models: one yes/no question per passage, ranked by P(yes).
+    "typesafe": RerankHost("systemone", "https://api.typesafe.ai/v1", "TYPESAFE_API_KEY",
+                           needs_key=True, default_model="jev-latest"),
+}
+
+CROSS_ENCODER_PROVIDERS = (*RERANK_HOSTS, "onnx")
+
+# Kept for callers that import them.
+COHERE_RERANK_URL = RERANK_HOSTS["cohere"].base_url
+JINA_RERANK_URL = RERANK_HOSTS["jina"].base_url
+VOYAGE_RERANK_URL = RERANK_HOSTS["voyage"].base_url
+
+# Jev scores one Noul (yes/no) question per passage. The state carries the
+# query and every passage once; questions are evaluated in parallel.
+SYSTEMONE_QUESTION = "Does passage `{pid}` in `passages` help answer `query`?"
+SYSTEMONE_CRITERIA = {
+    "true": "The passage answers the query or holds information someone asking it needs.",
+    "false": "The passage is unrelated, or shares only words or a broad topic with the query.",
+}
+
+
+def _shape_for(provider: str, model: str | None) -> str:
+    """The request format for `provider`. OpenRouter serves TypeSafe's
+    decision models on its System One endpoint, not on /rerank."""
+    if provider == "openrouter" and (model or "").lstrip("~").startswith("typesafe/"):
+        return "systemone"
+    return RERANK_HOSTS[provider].shape
+
 
 BodyLookup = Callable[[SearchResult], str]
 
@@ -147,6 +215,35 @@ def _apply_scores(
         )
         for i, c in indexed[:limit]
     ]
+
+
+def section_body_lookup(store: Any) -> BodyLookup:
+    """A memoized (doc_id, section_path) → section body reader over a
+    MarkdownStore, for the passages a reranker scores.
+
+    Candidates often share a source doc, so each doc is parsed once per
+    lookup. A missing doc or section reads as "", which the reranker
+    replaces with the candidate's snippet.
+    """
+    from amperstand_core.search.parser import parse_sections
+    from amperstand_core.store.errors import NotFound
+
+    doc_cache: dict[str, dict[tuple, str]] = {}
+
+    def lookup(c: SearchResult) -> str:
+        section_map = doc_cache.get(c.doc_id)
+        if section_map is None:
+            try:
+                doc = store.get(c.doc_id)
+            except NotFound:
+                doc_cache[c.doc_id] = {}
+                return ""
+            sections = parse_sections(doc.body, doc_title=doc.meta.title)
+            section_map = {tuple(s.path): s.body for s in sections}
+            doc_cache[c.doc_id] = section_map
+        return section_map.get(tuple(c.section_path), "")
+
+    return lookup
 
 
 # ── rerankers ────────────────────────────────────────────────────────
@@ -301,23 +398,23 @@ class LLMReranker(BaseReranker):
 
 
 class HTTPCrossEncoderReranker(BaseReranker):
-    """A cross-encoder behind an HTTP `/rerank` endpoint.
+    """A scoring model behind an HTTP API: any host in RERANK_HOSTS.
 
-    Request/response shapes by provider (verified Oct 2026):
-      tei       POST {base}/rerank {query, texts, raw_scores:false, truncate:true}
-                → [{index, score}]
-      infinity  POST {base}/rerank {query, documents, model?, top_n?}
-                → {results:[{index, relevance_score}]}
-      cohere    POST {base}/rerank {model, query, documents, top_n}      (base = .../v2)
-                → {results:[{index, relevance_score}]}
-      jina      POST {base}/rerank {model, query, documents, top_n}      (base = .../v1)
-                → {results:[{index, relevance_score}]}
-      voyage    POST {base}/rerank {model, query, documents, top_k}      (base = .../v1)
-                → {data:[{index, relevance_score}]}
+    Request/response formats (`shape`), verified Dec 2026:
+      tei        POST {base}/rerank {query, texts, raw_scores:false, truncate:true}
+                 → [{index, score}]
+      cohere     POST {base}/rerank {query, documents, model?, top_n}
+                 → {results:[{index, relevance_score}]}
+                 Cohere, Jina, Infinity, OpenRouter, Fireworks, vLLM, ...
+      voyage     POST {base}/rerank {query, documents, model, top_k}
+                 → {data:[{index, relevance_score}]}
+      deepinfra  POST {base}/{model} {queries:[query], documents}
+                 → {scores:[float, ...]}   (one per document, in order)
+      systemone  POST {base}/systemone {model, state, questions}
+                 → {answers:{<id>:{noul}}}  (TypeSafe Jev, direct or via OpenRouter)
     """
 
     kind = "cross_encoder"
-    _DEFAULT_URLS = {"cohere": COHERE_RERANK_URL, "jina": JINA_RERANK_URL, "voyage": VOYAGE_RERANK_URL}
 
     def __init__(
         self,
@@ -331,18 +428,24 @@ class HTTPCrossEncoderReranker(BaseReranker):
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
-        if provider not in ("tei", "infinity", "cohere", "jina", "voyage"):
-            raise RerankError(f"unknown cross-encoder provider {provider!r}")
+        host = RERANK_HOSTS.get(provider)
+        if host is None:
+            raise RerankError(
+                f"unknown rerank provider {provider!r}; one of {', '.join(RERANK_HOSTS)}"
+            )
         self.provider = provider
-        base_url = base_url or self._DEFAULT_URLS.get(provider)
+        base_url = base_url or host.base_url
         if not base_url:
             raise RerankError(f"AMPERSTAND_RERANK_BASE_URL is required for provider={provider}")
-        if provider in ("cohere", "jina", "voyage") and not api_key:
-            raise RerankError(f"AMPERSTAND_RERANK_API_KEY is required for provider={provider}")
-        if provider in ("cohere", "jina", "voyage") and not model:
+        if host.needs_key and not api_key:
+            hint = f" (or {host.key_env})" if host.key_env else ""
+            raise RerankError(f"AMPERSTAND_RERANK_API_KEY{hint} is required for provider={provider}")
+        model = model or host.default_model
+        if host.needs_model and not model:
             raise RerankError(f"AMPERSTAND_RERANK_MODEL is required for provider={provider}")
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.shape = _shape_for(provider, model)
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -350,24 +453,83 @@ class HTTPCrossEncoderReranker(BaseReranker):
 
     def describe(self) -> dict[str, object]:
         return {"kind": self.kind, "provider": self.provider, "model": self.model,
-                "base_url": self.base_url}
+                "shape": self.shape, "base_url": self.base_url}
+
+    # ── request ──
+
+    def _url(self) -> str:
+        if self.shape == "deepinfra":
+            return f"{self.base_url}/{self.model}"
+        if self.shape == "systemone":
+            return f"{self.base_url}/systemone"
+        return f"{self.base_url}/rerank"
 
     def _body(self, query: str, docs: list[str]) -> dict[str, Any]:
-        if self.provider == "tei":
+        if self.shape == "tei":
             return {"query": query, "texts": docs, "raw_scores": False, "truncate": True}
+        if self.shape == "deepinfra":
+            return {"queries": [query], "documents": docs}
+        if self.shape == "systemone":
+            ids = _systemone_ids(len(docs))
+            return {
+                "model": self.model,
+                "state": {"query": query, "passages": dict(zip(ids, docs))},
+                "questions": {
+                    pid: {"type": "noul",
+                          "instructions": SYSTEMONE_QUESTION.format(pid=pid),
+                          "criteria": SYSTEMONE_CRITERIA}
+                    for pid in ids
+                },
+            }
         body: dict[str, Any] = {"query": query, "documents": docs}
         if self.model:
             body["model"] = self.model
-        if self.provider == "voyage":
+        if self.shape == "voyage":
             body["top_k"] = len(docs)
         else:
             body["top_n"] = len(docs)
         return body
 
+    # ── response ──
+
+    def _parse(self, payload: Any, n_docs: int) -> dict[int, float]:
+        if isinstance(payload, dict) and payload.get("error"):
+            raise RerankError(f"{self.provider} rerank error: {str(payload['error'])[:300]}")
+        scores: dict[int, float] = {}
+        if self.shape == "deepinfra":
+            vals = payload.get("scores") if isinstance(payload, dict) else None
+            for i, v in enumerate(vals or []):
+                if i < n_docs and isinstance(v, (int, float)):
+                    scores[i] = float(v)
+            return scores
+        if self.shape == "systemone":
+            answers = payload.get("answers") if isinstance(payload, dict) else None
+            for i, pid in enumerate(_systemone_ids(n_docs)):
+                ans = (answers or {}).get(pid)
+                if isinstance(ans, dict) and isinstance(ans.get("noul"), (int, float)):
+                    scores[i] = float(ans["noul"])
+            return scores
+        if isinstance(payload, list):                       # TEI
+            rows: Any = payload
+        elif isinstance(payload, dict):
+            rows = payload.get("results") or payload.get("data") or []
+        else:
+            rows = []
+        for r in rows:
+            if not isinstance(r, dict) or "index" not in r:
+                continue
+            val = r.get("relevance_score", r.get("score"))
+            if val is None:
+                continue
+            idx = int(r["index"])
+            if 0 <= idx < n_docs:
+                scores[idx] = float(val)
+        return scores
+
     def _score(self, query: str, items: list[dict[str, Any]]) -> dict[int, float]:
         docs = [_passage_text(it) for it in items]
         try:
-            resp = self._client.post(f"{self.base_url}/rerank", json=self._body(query, docs))
+            resp = self._client.post(self._url(), json=self._body(query, docs))
         except httpx.HTTPError as exc:
             raise RerankError(f"{self.provider} rerank request failed: {exc}") from exc
         if resp.status_code >= 300:
@@ -376,22 +538,11 @@ class HTTPCrossEncoderReranker(BaseReranker):
             payload = resp.json()
         except ValueError as exc:
             raise RerankError(f"{self.provider} rerank returned non-JSON") from exc
-        rows: Any
-        if isinstance(payload, list):                       # TEI
-            rows = payload
-        elif isinstance(payload, dict):
-            rows = payload.get("results") or payload.get("data") or []
-        else:
-            rows = []
-        scores: dict[int, float] = {}
-        for r in rows:
-            if not isinstance(r, dict) or "index" not in r:
-                continue
-            val = r.get("relevance_score", r.get("score"))
-            if val is None:
-                continue
-            scores[int(r["index"])] = float(val)
-        return scores
+        return self._parse(payload, len(docs))
+
+
+def _systemone_ids(n: int) -> list[str]:
+    return [f"p{i:02d}" for i in range(n)]
 
 
 class ONNXCrossEncoderReranker(BaseReranker):
@@ -498,22 +649,39 @@ class RerankConfig:
     extra: dict[str, str] = field(default_factory=dict)
 
 
-_RERANK_KEY_FALLBACK = {
-    "openai": "OPENAI_API_KEY", "openai_compatible": "OPENAI_API_KEY",
-    "cohere": "COHERE_API_KEY", "jina": "JINA_API_KEY", "voyage": "VOYAGE_API_KEY",
-}
+def _key_env(provider: str) -> str | None:
+    """The vendor variable a provider's key falls back to."""
+    if provider in LLM_PROVIDERS:
+        return "OPENAI_API_KEY"
+    host = RERANK_HOSTS.get(provider)
+    return host.key_env if host else None
+
+
+def _infer_kind(provider: str | None) -> str:
+    """AMPERSTAND_RERANK_KIND is optional: the provider says what it is."""
+    if provider is None or provider in LLM_PROVIDERS:
+        return "llm"
+    if provider == "none":
+        return "none"
+    if provider in CROSS_ENCODER_PROVIDERS:
+        return "cross_encoder"
+    raise RerankError(
+        f"AMPERSTAND_RERANK_PROVIDER={provider!r} is not one of "
+        f"{', '.join((*LLM_PROVIDERS, *CROSS_ENCODER_PROVIDERS, 'none'))}"
+    )
 
 
 def rerank_config_from_env(env: Mapping[str, str] | None = None) -> RerankConfig:
     e = os.environ if env is None else env
     g = lambda k, d=None: (e.get(k) or "").strip() or d  # noqa: E731
-    kind = (g("AMPERSTAND_RERANK_KIND", "llm") or "llm").lower().replace("-", "_")
+    provider = g("AMPERSTAND_RERANK_PROVIDER")
+    provider = provider.lower().replace("-", "_") if provider else None
+    raw_kind = g("AMPERSTAND_RERANK_KIND")
+    kind = raw_kind.lower().replace("-", "_") if raw_kind else _infer_kind(provider)
     if kind not in KINDS:
         raise RerankError(f"AMPERSTAND_RERANK_KIND={kind!r} is not one of {', '.join(KINDS)}")
-    provider = g("AMPERSTAND_RERANK_PROVIDER")
     if not provider:
         provider = "openai" if kind == "llm" else ("tei" if kind == "cross_encoder" else "none")
-    provider = provider.lower().replace("-", "_")
     if kind == "llm" and provider not in LLM_PROVIDERS:
         raise RerankError(f"rerank kind=llm needs provider in {LLM_PROVIDERS}, got {provider!r}")
     if kind == "cross_encoder" and provider not in CROSS_ENCODER_PROVIDERS:
@@ -521,9 +689,8 @@ def rerank_config_from_env(env: Mapping[str, str] | None = None) -> RerankConfig
             f"rerank kind=cross_encoder needs provider in {CROSS_ENCODER_PROVIDERS}, got {provider!r}"
         )
     model = g("AMPERSTAND_RERANK_MODEL") or (DEFAULT_LLM_MODEL if kind == "llm" else None)
-    api_key = g("AMPERSTAND_RERANK_API_KEY") or (
-        g(_RERANK_KEY_FALLBACK[provider]) if provider in _RERANK_KEY_FALLBACK else None
-    )
+    key_env = _key_env(provider)
+    api_key = g("AMPERSTAND_RERANK_API_KEY") or (g(key_env) if key_env else None)
     base_url = g("AMPERSTAND_RERANK_BASE_URL")
     if not base_url and provider == "openai":
         base_url = g("OPENAI_BASE_URL")

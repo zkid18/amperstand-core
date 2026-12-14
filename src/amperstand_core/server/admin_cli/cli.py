@@ -16,6 +16,7 @@ from amperstand_core.server.admin_cli.commands import classifier as classifier_c
 from amperstand_core.server.admin_cli.commands import feeds_sync as feeds_sync_cmd
 from amperstand_core.server.admin_cli.commands import integrity as integrity_cmd
 from amperstand_core.server.admin_cli.commands import reindex as reindex_cmd
+from amperstand_core.server.admin_cli.commands import rerank_check as rerank_check_cmd
 from amperstand_core.server.admin_cli.commands import rotate_key as rotate_key_cmd
 from amperstand_core.server.admin_cli.commands import stats as stats_cmd
 from amperstand_core.server.admin_cli.commands import vec_rebuild as vec_rebuild_cmd
@@ -102,6 +103,38 @@ def vec_rebuild(
 ) -> None:
     """Backfill (or refresh) the semantic search vector index."""
     vec_rebuild_cmd.run(_resolve(env_file), force=force, dry_run=dry_run)
+
+
+@app.command(name="rerank-check")
+def rerank_check(
+    specs: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Rerankers to try, as provider[:model], e.g. voyage:rerank-3 "
+            "openrouter:cohere/rerank-4-pro openrouter:typesafe/jev-1.14. "
+            "None: the configured reranker.",
+            show_default=False,
+        ),
+    ] = None,
+    env_file: EnvFileOpt = None,
+    query: Annotated[
+        str | None,
+        typer.Option("--query", "-q", help="Rerank the vault's keyword hits for this query "
+                     "instead of the built-in probe."),
+    ] = None,
+    show: Annotated[
+        int,
+        typer.Option("--show", help="With --query: how many results to print per reranker."),
+    ] = 10,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Endpoint for hosts without a default URL "
+                     "(tei, infinity, cohere_compatible)."),
+    ] = None,
+) -> None:
+    """Try rerank providers: check key, endpoint and ranking before the server uses one."""
+    rerank_check_cmd.run(_resolve(env_file), specs or [], query=query, show=show,
+                         base_url=base_url)
 
 
 classifier_app = typer.Typer(
