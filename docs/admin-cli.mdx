@@ -93,8 +93,9 @@ Requires `OPENAI_API_KEY` to be set in the env file. Costs ~$0.02 per 1,000 docs
 ### `rerank-check` — test rerank providers
 
 ```bash
-amperstand-admin rerank-check                                    # the configured reranker
-amperstand-admin rerank-check voyage:rerank-3 openrouter:typesafe/jev-1.14
+amperstand-admin rerank-check                                       # the configured reranker
+amperstand-admin rerank-check voyage:rerank-3 typesafe:jev-latest   # direct, one key each
+amperstand-admin rerank-check onnx                                  # local model, no key
 amperstand-admin rerank-check --query "<question>" voyage:rerank-3  # on the vault's keyword hits
 ```
 

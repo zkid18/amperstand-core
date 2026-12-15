@@ -56,22 +56,29 @@ A misconfigured provider, such as a missing key or an unknown provider name, doe
 
 ## Test before switching
 
-`amperstand-admin rerank-check` calls one or more rerankers from the server and reports whether each works. Each argument is `provider[:model]`; with no argument it checks the configured reranker.
+`amperstand-admin rerank-check` calls one or more rerankers from the server and reports whether each works. Each argument is `provider[:model]` with any provider from the table; with no argument it checks the configured reranker.
 
 ```bash
 amperstand-admin rerank-check
-amperstand-admin rerank-check voyage:rerank-3 openrouter:cohere/rerank-4-pro openrouter:typesafe/jev-1.14
+amperstand-admin rerank-check voyage:rerank-3 typesafe:jev-latest cohere:rerank-v4.0-pro
+amperstand-admin rerank-check onnx
+amperstand-admin rerank-check --base-url http://localhost:8080 tei
 ```
+
+Each argument calls its provider directly. [OpenRouter](/openrouter) only saves holding one key per vendor.
 
 Each reranker gets one line: `ok`, `MISRANKED` or `ERROR`, the time the call took, the passages in its order, and their scores.
 
-Without `--query`, each reranker sorts five built-in passages in which one answers the probe query, and passes when that passage comes first. With `--query`, each reranker sorts your vault's keyword (BM25) hits for that query, printed next to each hit's keyword rank:
+Without `--query`, each reranker sorts five built-in passages and passes when the one that answers the probe query comes first. Another passage shares most of the query's words without answering it, so a reranker that matches words rather than meaning fails: `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` on `onnx` ranks that passage first.
+
+With `--query`, each reranker sorts your vault's keyword (BM25) hits for that query, printed next to each hit's keyword rank:
 
 ```bash
-amperstand-admin rerank-check --query "why did the server run out of memory" voyage:rerank-3 openrouter:typesafe/jev-1.14
+amperstand-admin rerank-check --query "why did the server run out of memory" voyage:rerank-3 typesafe:jev-latest
 ```
 
-- An argument for a provider other than the configured one takes its key from that provider's key variable and ignores `AMPERSTAND_RERANK_API_KEY` and `AMPERSTAND_RERANK_BASE_URL`.
+- Keys come from the server's env file (`--env-file`, default `/etc/amperstand/env`) and the shell, and the shell wins. Each argument uses its provider's key variable; `onnx`, `tei`, `infinity` and `cohere_compatible` need none.
+- An argument for a provider other than the configured one ignores `AMPERSTAND_RERANK_API_KEY` and `AMPERSTAND_RERANK_BASE_URL`.
 - `--base-url` sets the endpoint for providers without a default one (`tei`, `infinity`, `cohere_compatible`).
 - `--query` candidates are keyword hits only, not the server's hybrid list, so no embedding model is loaded.
 - Provider errors are reported, never replaced by the fused order. The exit code is `1` when any reranker errors or misranks the probe.
