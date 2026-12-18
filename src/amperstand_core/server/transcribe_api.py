@@ -167,14 +167,19 @@ runner = Runner()
 
 def _status(job_dir: Path) -> dict[str, Any]:
     job = _read(job_dir)
+    queued: list[str] = []
+    if job["status"] == QUEUED:
+        queued = [d.name for d in _jobs(QUEUED)]
+        if job_dir.name not in queued:  # the runner took it after the first read
+            job = _read(job_dir)
     out = {k: job.get(k) for k in ("id", "status", "title", "duration", "doc_id", "error", "created", "started", "finished")}
     if job["status"] == RUNNING:
         try:
             out["done_seconds"] = json.loads((job_dir / "progress.json").read_text())["done_seconds"]
         except (OSError, ValueError, KeyError):
             out["done_seconds"] = 0.0
-    if job["status"] == QUEUED:
-        out["queue_position"] = [d.name for d in _jobs(QUEUED)].index(job_dir.name) + 1
+    if job["status"] == QUEUED and job_dir.name in queued:
+        out["queue_position"] = queued.index(job_dir.name) + 1
     return out
 
 

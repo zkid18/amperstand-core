@@ -156,3 +156,21 @@ def test_a_job_interrupted_by_a_restart_runs_again(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(runner, "_loop", lambda: None)
     runner.start()
     assert json.loads((job_dir / "job.json").read_text())["status"] == "queued"
+
+
+def test_status_while_the_runner_starts_the_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The runner can take a queued job between reading it and listing the queue."""
+    monkeypatch.setenv("AMPERSTAND_DATA_DIR", str(tmp_path / "vault"))
+    job_dir = tmp_path / "vault" / ".store" / "transcribe" / "1700000000-deadbeef"
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.json").write_text(json.dumps({"id": job_dir.name, "status": "queued"}))
+    list_jobs = transcribe_api._jobs
+
+    def runner_takes_it(status: str):
+        transcribe_api._update(job_dir, status="running", started=2.0)
+        return list_jobs(status)
+
+    monkeypatch.setattr(transcribe_api, "_jobs", runner_takes_it)
+    out = transcribe_api._status(job_dir)
+    assert out["status"] == "running" and out["done_seconds"] == 0.0
+    assert "queue_position" not in out
