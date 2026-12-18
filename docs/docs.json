@@ -27,6 +27,8 @@
               "quickstart",
               "server-install-docker",
               "configuration",
+              "rerank",
+              "openrouter",
               "deployment",
               "api-key"
             ]

@@ -1,0 +1,84 @@
+---
+title: Rerank providers
+description: "Which model re-sorts hybrid-search results, how to connect one, and how to test it before the server uses it."
+---
+
+Hybrid search with `"rerank": true` sends the query and the top fused candidates to a reranker, which re-sorts them by relevance. `AMPERSTAND_RERANK_PROVIDER` picks the reranker. The query and each candidate passage (its heading path plus up to `AMPERSTAND_RERANK_MAX_CHARS` characters of body) go to that provider's host.
+
+## Providers
+
+| `AMPERSTAND_RERANK_PROVIDER` | What it calls | Key variable | Model examples |
+| --- | --- | --- | --- |
+| `openrouter` | [OpenRouter](/openrouter): many vendors behind one key | `OPENROUTER_API_KEY` | `voyageai/rerank-3`, `cohere/rerank-4-pro`, `qwen/qwen3-reranker-8b`, `typesafe/jev-1.14` |
+| `voyage` | Voyage AI | `VOYAGE_API_KEY` | `rerank-3`, `rerank-3-lite` |
+| `cohere` | Cohere | `COHERE_API_KEY` | `rerank-v4.0-pro`, `rerank-v4.0-fast`, `rerank-v3.5` |
+| `jina` | Jina AI | `JINA_API_KEY` | `jina-reranker-v3` |
+| `fireworks` | Fireworks AI | `FIREWORKS_API_KEY` | `fireworks/qwen3-reranker-8b` |
+| `deepinfra` | DeepInfra | `DEEPINFRA_API_KEY` | `Qwen/Qwen3-Reranker-8B` |
+| `typesafe` | TypeSafe's Jev decision model | `TYPESAFE_API_KEY` | `jev-latest` (default), `jev-1.14.0` |
+| `tei` | A Text Embeddings Inference server you run | none | the served model |
+| `infinity`, `cohere_compatible` | Any server with a Cohere-style `POST /rerank`: Infinity, vLLM, LiteLLM, SiliconFlow | optional | the served model |
+| `onnx` | A cross-encoder inside the server process | none | a local model directory |
+| `openai` (default), `openai_compatible` | A chat model that grades every passage 0–10 | `OPENAI_API_KEY` | `gpt-4o-mini` (default) |
+
+Jev, whether called directly or through OpenRouter, answers one yes/no question per passage, and passages are ranked by the probability of yes.
+
+## Configure
+
+Add the provider, model and key to the server's env file, then restart the server:
+
+```bash
+# /etc/amperstand/env
+AMPERSTAND_RERANK_PROVIDER=voyage
+AMPERSTAND_RERANK_MODEL=rerank-3
+VOYAGE_API_KEY=<key>
+```
+
+```bash
+sudo systemctl restart amperstand-server
+```
+
+| Variable | Default | What |
+| --- | --- | --- |
+| `AMPERSTAND_RERANK_PROVIDER` | `openai` | A provider from the table above |
+| `AMPERSTAND_RERANK_MODEL` | `gpt-4o-mini` for `openai`, `jev-latest` for `typesafe` | Required for every vendor and router |
+| `AMPERSTAND_RERANK_API_KEY` | none | Overrides the provider's key variable |
+| `AMPERSTAND_RERANK_BASE_URL` | the provider's API | Required for `tei`, `infinity`, `cohere_compatible` and `openai_compatible` |
+| `AMPERSTAND_RERANK_MAX_CANDIDATES` | `30` | How many top fused candidates are re-scored, whatever `limit` is. Results past it keep their fused order, flagged in `meta.warnings` |
+| `AMPERSTAND_RERANK_MAX_CHARS` | `600` | Body characters sent per passage |
+| `AMPERSTAND_RERANK_TIMEOUT_S` | `20` | Request timeout |
+| `AMPERSTAND_RERANK_FAIL_MODE` | `soft` | What happens when the provider fails: `soft` returns the fused order with `meta.rerank_applied: false` and the error in `meta.warnings`; `hard` answers `503 rerank_provider_unavailable` |
+| `AMPERSTAND_RERANK_ENABLED` | `1` | `0` turns rerank off; requests with `"rerank": true` get `503 rerank_unavailable` |
+
+The `onnx` provider needs the `amperstand-core[onnx]` extra and `AMPERSTAND_RERANK_ONNX_DIR` pointing at a model directory with `tokenizer.json` and an ONNX graph.
+
+A misconfigured provider, such as a missing key or an unknown provider name, does not stop the server: requests with `"rerank": true` get a `503` whose detail names the problem.
+
+## Test before switching
+
+`amperstand-admin rerank-check` calls one or more rerankers from the server and reports whether each works. Each argument is `provider[:model]` with any provider from the table; with no argument it checks the configured reranker.
+
+```bash
+amperstand-admin rerank-check
+amperstand-admin rerank-check voyage:rerank-3 typesafe:jev-latest cohere:rerank-v4.0-pro
+amperstand-admin rerank-check onnx
+amperstand-admin rerank-check --base-url http://localhost:8080 tei
+```
+
+Each argument calls its provider directly. [OpenRouter](/openrouter) only saves holding one key per vendor.
+
+Each reranker gets one line: `ok`, `MISRANKED` or `ERROR`, the time the call took, the passages in its order, and their scores.
+
+Without `--query`, each reranker sorts five built-in passages and passes when the one that answers the probe query comes first. Another passage shares most of the query's words without answering it, so a reranker that matches words rather than meaning fails: `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` on `onnx` ranks that passage first.
+
+With `--query`, each reranker sorts your vault's keyword (BM25) hits for that query, printed next to each hit's keyword rank:
+
+```bash
+amperstand-admin rerank-check --query "why did the server run out of memory" voyage:rerank-3 typesafe:jev-latest
+```
+
+- Keys come from the server's env file (`--env-file`, default `/etc/amperstand/env`) and the shell, and the shell wins. Each argument uses its provider's key variable; `onnx`, `tei`, `infinity` and `cohere_compatible` need none.
+- An argument for a provider other than the configured one ignores `AMPERSTAND_RERANK_API_KEY` and `AMPERSTAND_RERANK_BASE_URL`.
+- `--base-url` sets the endpoint for providers without a default one (`tei`, `infinity`, `cohere_compatible`).
+- `--query` candidates are keyword hits only, not the server's hybrid list, so no embedding model is loaded.
+- Provider errors are reported, never replaced by the fused order. The exit code is `1` when any reranker errors or misranks the probe.

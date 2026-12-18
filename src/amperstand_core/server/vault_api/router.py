@@ -17,8 +17,8 @@ from amperstand_core.search import (
     SearchIndexer,
     SearchResult,
     VectorIndexer,
-    parse_sections,
 )
+from amperstand_core.search.rerank import section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
 from amperstand_core.store import (
     Conflict,
@@ -157,31 +157,8 @@ def _vec_meta(vec: VectorIndexer | None, mode: str, **kw) -> SearchMeta:
 
 
 def _make_body_lookup(store: MarkdownStore):
-    """Build a memoized (doc_id, section_path) → body fetcher for rerank.
-
-    Re-rank passes ~30 candidates and many often share the same source
-    doc — caching the parsed section list per-doc within a single request
-    avoids re-reading and re-parsing the same markdown N times.
-
-    Falls back to the empty string on NotFound or any extraction failure,
-    which `rerank_with_llm` then substitutes with the candidate's snippet.
-    """
-    doc_cache: dict[str, dict[tuple, str]] = {}
-
-    def lookup(c: SearchResult) -> str:
-        section_map = doc_cache.get(c.doc_id)
-        if section_map is None:
-            try:
-                doc = store.get(c.doc_id)
-            except NotFound:
-                doc_cache[c.doc_id] = {}
-                return ""
-            sections = parse_sections(doc.body, doc_title=doc.meta.title)
-            section_map = {tuple(s.path): s.body for s in sections}
-            doc_cache[c.doc_id] = section_map
-        return section_map.get(tuple(c.section_path), "")
-
-    return lookup
+    """Section bodies for the passages rerank scores (memoized per request)."""
+    return section_body_lookup(store)
 
 
 def _rrf_fuse(
