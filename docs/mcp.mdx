@@ -1,0 +1,74 @@
+---
+title: MCP server
+description: "Give Claude Code, Claude Desktop, Cursor or any MCP client read-only access to the vault: search, read and browse documents as native tools."
+---
+
+`amperstand-mcp` is an [MCP](https://modelcontextprotocol.io) server that exposes a vault to MCP clients as tools. It runs on the client's machine over stdio and calls the vault server's HTTP API with the API key. The vault server needs no changes.
+
+## Install
+
+Requires Python 3.10+.
+
+```bash
+uv tool install git+https://github.com/zkid18/amperstand-mcp
+```
+
+This puts `amperstand-mcp` on your `PATH`. `pipx install git+https://github.com/zkid18/amperstand-mcp` works too.
+
+## Configure
+
+| Variable | Value |
+| --- | --- |
+| `AMPERSTAND_URL` | The vault server, e.g. `https://vault.example.com` |
+| `AMPERSTAND_API_KEY` | The server's [API key](/api-key) |
+
+`amperstand-mcp` exits with status `2` when either is missing. The key travels in the `Authorization` header, so use an `https://` URL whenever the client and the vault server are on different machines.
+
+## Connect a client
+
+**Claude Code, every project.** Register the server once; Claude Code stores the values in its user config:
+
+```bash
+claude mcp add amperstand --scope user \
+  -e AMPERSTAND_URL=https://vault.example.com \
+  -e AMPERSTAND_API_KEY="$AMPERSTAND_API_KEY" \
+  -- amperstand-mcp
+```
+
+**Claude Code, one project.** Add `.mcp.json` at the project root. Claude Code expands `${VAR}` from the environment it starts in, so the key stays out of the file:
+
+```json
+{
+  "mcpServers": {
+    "amperstand": {
+      "command": "amperstand-mcp",
+      "env": {
+        "AMPERSTAND_URL": "https://vault.example.com",
+        "AMPERSTAND_API_KEY": "${AMPERSTAND_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+**Claude Desktop and Cursor.** Add the same `amperstand` entry under `mcpServers` in `claude_desktop_config.json` or `~/.cursor/mcp.json`, with the key written out in `env`. Desktop apps may not see your shell's `PATH`: if the server fails to start, set `command` to the full path that `which amperstand-mcp` prints.
+
+`claude mcp get amperstand` reports `Connected` once Claude Code can start the server. Clients load MCP servers when a session starts, so the tools appear in the next session.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `amperstand_search` | Search in `hybrid` (default), `keyword` or `semantic` mode. Returns sections with `doc_id`, snippet, score and a web UI link. `rerank: true` re-scores hybrid results. |
+| `amperstand_get_doc` | Read one document: metadata and Markdown body, paged by `offset` / `max_chars`. |
+| `amperstand_related_docs` | Documents similar in meaning to a given one. |
+| `amperstand_list_recent` | Newest documents by capture or update time, filtered by `since`, paged by `cursor`. |
+
+Every tool takes `response_format: "markdown" | "json"`. The `amperstand_research` prompt takes a question and tells the model to search the vault from several angles and cite documents by id.
+
+## Limits
+
+- **Read-only.** There is no capture tool. To add documents from an agent, use [shell-out](/agent-shell) or [`POST /capture`](/api-reference/capture).
+- **Local only.** The server runs over stdio next to the client. Clients that accept only remote MCP servers, such as claude.ai and ChatGPT connectors, cannot use it; use the [mini skill](/agent-mini-skill) with the HTTP API there.
+- **Rerank time depends on the server.** `rerank: true` waits for the server's [rerank provider](/rerank), up to 120 seconds.
+- **Keyword fallback.** When the server's semantic search is unavailable, hybrid search returns keyword-only results and labels them as such.

@@ -47,6 +47,7 @@
             "group": "Build with AI agents",
             "pages": [
               "agents-overview",
+              "mcp",
               "agent-mini-skill",
               "agent-shell",
               "agent-skill",
