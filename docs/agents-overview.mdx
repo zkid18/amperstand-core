@@ -1,17 +1,20 @@
 ---
 title: Build with AI agents
-description: "Make your vault the corpus your agent queries. Three patterns — pick the one that matches your stack."
+description: "Make your vault the corpus your agent queries. Pick the pattern that matches your stack."
 ---
 
 Your vault is a private, curated knowledge store — newsletters you trust, transcripts you sat through, articles you saved on purpose. Plugged into an AI agent, that becomes a research surface no public LLM can match: cited, owned, free of SEO landfill.
 
-This page is the front door. Three integration patterns, increasing in sophistication.
+This page is the front door: pick an integration pattern below.
 
 ## Pick a pattern
 
 <CardGroup cols={2}>
   <Card title="Mini skill (read + write)" icon="bolt" href="/agent-mini-skill">
     One short pasteable prompt covering BOTH reading and contributing. Default starting point — works in any agent context. **~50 lines, 5 minutes.**
+  </Card>
+  <Card title="MCP server (read-only)" icon="plug" href="/mcp">
+    Search, read and browse the vault as native tools in Claude Code, Claude Desktop, Cursor or any MCP client. **One install, one config entry.**
   </Card>
   <Card title="Shell-out" icon="terminal" href="/agent-shell">
     Your agent runs `amperstand capture <url>` as a shell command. Best when your agent already has a bash/exec tool. **15 minutes to wire up.**
@@ -29,6 +32,7 @@ This page is the front door. Three integration patterns, increasing in sophistic
 | If your stack is… | Use… |
 | --- | --- |
 | Anything, starting fresh | The [mini skill](/agent-mini-skill). Read + write in one prompt. Default. |
+| Claude Code, Claude Desktop or Cursor, reading the vault | The [MCP server](/mcp). Search, read and related docs as tools. |
 | Claude Code, ad-hoc | [Shell-out](/agent-shell) — your agent runs `amperstand` as a shell command. |
 | Claude Code, multi-phase research | The [Claude Skill](/agent-skill). Guided scope → research → cited report. |
 | Cursor | The [mini skill](/agent-mini-skill) in `.cursorrules` (read + write). |
