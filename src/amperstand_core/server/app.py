@@ -144,7 +144,8 @@ def _max_attempts() -> int:
 
 
 async def _record_attempt_failure(
-    store: JobStore, job_id: str, worker_id: int, error: str, *, retryable: bool = True,
+    store: JobStore, job_id: str, worker_id: int, error: str, *,
+    retryable: bool = True, min_delay_s: int = 0,
 ) -> None:
     """Book a failed attempt against a job and log which way it went.
 
@@ -161,7 +162,8 @@ async def _record_attempt_failure(
         )
         return
     status, next_at = await asyncio.to_thread(
-        store.fail_or_requeue, job_id, error, max_attempts=_max_attempts(),
+        store.fail_or_requeue, job_id, error,
+        max_attempts=_max_attempts(), min_delay_s=min_delay_s,
     )
     if status == STATUS_QUEUED:
         log.warning(
@@ -236,6 +238,7 @@ async def _capture_worker(stop: asyncio.Event, *, worker_id: int = 0) -> None:
             await _record_attempt_failure(
                 store, job_id, worker_id, f"{type(e).__name__}: {e}",
                 retryable=getattr(e, "retryable", True),
+                min_delay_s=getattr(e, "retry_delay_s", 0),
             )
     log.info("capture-worker[%d]: stopped", worker_id)
 
@@ -286,7 +289,7 @@ def _enroll_failed_capture(
             fallback_title=fallback_title,
             error=detail,
             attempts=1,
-            delay_s=backoff_seconds(1),
+            delay_s=max(backoff_seconds(1), getattr(error, "retry_delay_s", 0)),
         )
     except Exception:  # noqa: BLE001
         # The queue is a safety net, not the contract. If SQLite is unhappy we

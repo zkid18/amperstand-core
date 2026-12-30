@@ -26,7 +26,7 @@ The server reads its configuration from environment variables (typically via `/e
 | --- | --- | --- |
 | `AMPERSTAND_CAPTURE_WORKERS` | `1` | Concurrent async-capture workers |
 | `AMPERSTAND_CAPTURE_JOB_TIMEOUT_S` | `120` | Per-job extraction timeout |
-| `AMPERSTAND_CAPTURE_MAX_ATTEMPTS` | `3` | Attempts per capture before the job is `failed`; retries back off from 1 min to 1 h |
+| `AMPERSTAND_CAPTURE_MAX_ATTEMPTS` | `3` | Attempts per capture before the job is `failed`; retries back off from 1 min to 1 h, and wait at least 30 min after a bot check |
 | `AMPERSTAND_CHAT_MODEL` | `gpt-4o-mini` | Model used by the chat API (`POST /chat`) |
 | `AMPERSTAND_RERANK_*` | `openai`, `gpt-4o-mini` | Rerank provider, model and limits; see [Rerank providers](/rerank) |
 
@@ -67,11 +67,14 @@ Sizing on a 1-vCPU, 2 GB server: `small` transcribes at about 1.2× real time an
 
 ## Outbound proxy (optional)
 
-Some hosts block bots from YouTube / X / LinkedIn. If you have a residential proxy, set:
+Some sites block cloud servers: YouTube, X, LinkedIn and many sites behind Cloudflare. If you have a residential proxy, set:
 
 | Variable | What |
 | --- | --- |
-| `AMPERSTAND_PROXY_URL` | HTTP(S) proxy URL passed to yt-dlp and trafilatura |
+| `AMPERSTAND_HTTP_PROXY` | Proxy URL (`http://user:pass@host:port`). Articles use it when the direct fetch is blocked or comes back as a bot check; the headless browser and YouTube always use it |
+| `AMPERSTAND_YOUTUBE_PROXY` | A different proxy for YouTube only |
+
+`AMPERSTAND_PROXY_URL`, the name this page used to give, works too.
 
 ## API surface + admin behavior
 

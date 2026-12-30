@@ -334,3 +334,51 @@ class TestPermanentFailures:
         assert row["status"] == STATUS_FAILED
         assert row["attempts"] == 1
         assert "Post not found" in row["error"]
+
+
+# ── bot checks ──────────────────────────────────────────────────────
+
+
+def _walled(*_a, **_k):
+    from amperstand_core.extractor import CaptureWalledError
+
+    raise CaptureWalledError("Anti-bot wall served", reason="made up")
+
+
+def _wait_s(next_attempt_at: str) -> float:
+    from datetime import datetime, timezone
+
+    due = datetime.fromisoformat(next_attempt_at.replace("Z", "+00:00"))
+    return (due - datetime.now(timezone.utc)).total_seconds()
+
+
+class TestBotCheckRetries:
+    """The next try uses the same address, so a minute's wait changes nothing."""
+
+    def test_sync_capture_waits_half_an_hour(self, client3: TestClient):
+        with patch("amperstand_core.server.app.extract_article", _walled):
+            r = client3.post("/capture", json={"url": "https://example.com/wall"}, headers=HEAD)
+        assert "queued for retry" in r.json()["detail"]
+        job = client3.get("/jobs", headers=HEAD).json()["items"][0]
+        assert _wait_s(job["next_attempt_at"]) > 1700
+
+    def test_worker_waits_half_an_hour(self, client3: TestClient):
+        import time
+
+        with patch("amperstand_core.server.app.extract_article", _walled):
+            job_id = client3.post(
+                "/capture/async", json={"url": "https://example.com/wall"}, headers=HEAD,
+            ).json()["job_id"]
+            deadline = time.time() + 10
+            row = client3.get(f"/jobs/{job_id}", headers=HEAD).json()
+            while time.time() < deadline and not row.get("next_attempt_at"):
+                time.sleep(0.1)
+                row = client3.get(f"/jobs/{job_id}", headers=HEAD).json()
+        assert row["status"] == STATUS_QUEUED
+        assert _wait_s(row["next_attempt_at"]) > 1700
+
+    def test_other_failures_keep_the_short_wait(self, client3: TestClient):
+        with patch("amperstand_core.server.app.extract_article", _boom):
+            client3.post("/capture", json={"url": "https://example.com/flaky"}, headers=HEAD)
+        job = client3.get("/jobs", headers=HEAD).json()["items"][0]
+        assert _wait_s(job["next_attempt_at"]) < 100

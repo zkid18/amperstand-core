@@ -69,6 +69,30 @@ def is_linkedin_url(url: str) -> bool:
     return any(p.search(url) for p in _LINKEDIN_PATTERNS)
 
 
+# How a page was fetched. Named in the error when every route met a wall.
+_ROUTE_DIRECT = "direct"
+_ROUTE_PROXY = "proxy"
+_ROUTE_BROWSER = "headless browser"
+
+
+class CaptureWalledError(ValueError):
+    """The site answered with a bot check or a login page, not the article.
+
+    `retry_delay_s` tells the job queue not to come back within the minute:
+    the next attempt uses the same address and the same routes.
+    """
+
+    retry_delay_s = 1800
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class PageNotFoundError(ValueError):
+    """The site answered with its "page not found" page."""
+
+
 def _playwright_proxy_kwargs() -> dict | None:
     """Translate AMPERSTAND_HTTP_PROXY (user:pass@host:port URL) into the
     shape playwright expects for chromium.launch(proxy=...). None if no
@@ -116,8 +140,9 @@ def _fetch_with_playwright(url: str) -> str:
     return html
 
 
-def _fetch_url(url: str) -> str:
-    """Fetch URL HTML with multi-tier fallback.
+def _fetch_url(url: str) -> tuple[str, str]:
+    """Fetch URL HTML with multi-tier fallback. Returns (html, route), where
+    route names the tier that answered.
 
     Order: trafilatura direct → httpx direct → httpx via proxy (if configured)
     → playwright. The proxy tier is skipped entirely when no proxy is set —
@@ -126,7 +151,7 @@ def _fetch_url(url: str) -> str:
     # Tier 1: trafilatura (fast, lightweight, urllib internally — no proxy)
     downloaded = trafilatura.fetch_url(url)
     if downloaded:
-        return downloaded
+        return downloaded, _ROUTE_DIRECT
     logger.debug("trafilatura failed for %s, trying httpx", url)
 
     # Tier 2: httpx with browser headers, direct
@@ -134,7 +159,7 @@ def _fetch_url(url: str) -> str:
         resp = httpx.get(url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=30)
         resp.raise_for_status()
         if resp.text and len(resp.text.strip()) > 200:
-            return resp.text
+            return resp.text, _ROUTE_DIRECT
         logger.debug("httpx (direct) returned thin content for %s", url)
     except httpx.HTTPError as exc:
         logger.debug("httpx (direct) failed for %s: %s", url, exc)
@@ -142,11 +167,21 @@ def _fetch_url(url: str) -> str:
     # Tier 3: httpx via proxy (residential, escapes datacenter IP blocks)
     via_proxy = _fetch_via_proxy(url)
     if via_proxy:
-        return via_proxy
+        return via_proxy, _ROUTE_PROXY
 
     # Tier 4: headless browser (handles JS-rendered pages)
     logger.info("Using playwright for %s", url)
-    return _fetch_with_playwright(url)
+    return _fetch_with_playwright(url), _ROUTE_BROWSER
+
+
+def _try_playwright(url: str) -> str | None:
+    """The browser route as a second chance: None instead of an exception, so
+    a missing or crashed Chromium doesn't hide the wall that led here."""
+    try:
+        return _fetch_with_playwright(url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("headless browser failed for %s: %s", url, exc)
+        return None
 
 
 def _fetch_via_proxy(url: str) -> str | None:
@@ -188,18 +223,15 @@ _CHALLENGE_HTML_MARKERS = (
     "data-sitekey=",                    # generic captcha sitekey attribute
 )
 
-# Title patterns that strongly suggest the page is a wall, not content.
-# Substring match is intentional — Cloudflare/Akamai/etc localize the
-# trailing text but keep these stems.
-_CHALLENGE_TITLE_STEMS = (
-    "just a moment",
-    "attention required",
-    "access denied",
-    "ddos protection",
-    "verify you are",
-    "verifying you are",
-    "checking your browser",
-    "security check",
+# Sites behind Cloudflare can carry this script on ordinary pages too, not
+# only on the challenge page. On its own it is not proof of a wall, so it is
+# ignored once a page has yielded this much readable text.
+_PASSIVE_HTML_MARKERS = ("/cdn-cgi/challenge-platform/",)
+_PASSIVE_MARKER_MIN_CHARS = 1500
+
+# Title patterns of a missing page. Never saved either, but calling it a bot
+# check would send people looking in the wrong place.
+_NOT_FOUND_TITLE_STEMS = (
     # 404 / not-found pages — many sites serve these with HTTP 200 + a
     # standard error page body, which the extractor used to silently
     # save (friction test: Verge "404 Not Found | The Verge" landed in
@@ -212,6 +244,20 @@ _CHALLENGE_TITLE_STEMS = (
     "page can’t be found",  # smart-quote variant
     "this page isn't available",
     "this page isn’t available",
+)
+
+# Title patterns that strongly suggest the page is a wall, not content.
+# Substring match is intentional — Cloudflare/Akamai/etc localize the
+# trailing text but keep these stems.
+_CHALLENGE_TITLE_STEMS = (
+    "just a moment",
+    "attention required",
+    "access denied",
+    "ddos protection",
+    "verify you are",
+    "verifying you are",
+    "checking your browser",
+    "security check",
     # LinkedIn login walls — surfaced 2026-06-14 testing public profile URLs.
     # Some profiles extract fine; others (rate-limited / A/B'd) get the login
     # wall served with title "Sign Up | LinkedIn". Body lands around 450 chars,
@@ -282,6 +328,37 @@ def _twitter_account_from_title(title: str | None) -> str | None:
     return m.group(1).lower() if m else None
 
 
+def _html_marker(text: str | None, html: str | None) -> str | None:
+    """The first bot-check marker in the page's HTML that counts, or None."""
+    if not html:
+        return None
+    h = html[:50_000]  # cap scan for huge SPA payloads
+    has_article = len((text or "").strip()) >= _PASSIVE_MARKER_MIN_CHARS
+    for marker in _CHALLENGE_HTML_MARKERS:
+        if marker in h and not (has_article and marker in _PASSIVE_HTML_MARKERS):
+            return marker
+    return None
+
+
+def _is_not_found(title: str | None) -> bool:
+    norm_title = (title or "").strip().lower()
+    return any(stem in norm_title for stem in _NOT_FOUND_TITLE_STEMS)
+
+
+def _wall_reason(text: str | None, title: str | None, html: str | None) -> str:
+    """Say which sign made `_looks_like_challenge` reject this page."""
+    marker = _html_marker(text, html)
+    if marker:
+        return f"the page contains a bot check ({marker})"
+    norm_title = (title or "").strip().lower()
+    for stem in (*_CHALLENGE_TITLE_STEMS, *_NOT_FOUND_TITLE_STEMS):
+        if stem in norm_title:
+            return f'the page title says "{stem}"'
+    if norm_title in {"", "untitled"}:
+        return f"no title and only {len((text or '').strip())} characters of text"
+    return "the text is an error page or belongs to another post"
+
+
 def _looks_like_challenge(
     text: str | None, title: str | None, html: str | None, *, url: str | None = None
 ) -> bool:
@@ -334,15 +411,12 @@ def _looks_like_challenge(
                     return True
                 return False
 
-    if html:
-        h = html[:50_000]  # cap scan for huge SPA payloads
-        for marker in _CHALLENGE_HTML_MARKERS:
-            if marker in h:
-                return True
+    if _html_marker(text, html):
+        return True
 
     norm_title = (title or "").strip().lower()
     if norm_title:
-        for stem in _CHALLENGE_TITLE_STEMS:
+        for stem in (*_CHALLENGE_TITLE_STEMS, *_NOT_FOUND_TITLE_STEMS):
             if stem in norm_title:
                 return True
 
@@ -471,8 +545,8 @@ def extract_article_from_html(
 
     if _looks_like_challenge(text, title, html, url=url):
         raise ValueError(
-            f"Supplied HTML for {url} looks like a wall/challenge page; "
-            f"capture aborted."
+            f"Supplied HTML for {url} looks like a wall/challenge page: "
+            f"{_wall_reason(text, title, html)}. Capture aborted."
         )
 
     text = re.sub(r"!\[\]\(\)\s*\|?\s*", "", text)
@@ -488,44 +562,74 @@ def extract_article_from_html(
     )
 
 
+def _wall_advice() -> str:
+    advice = (
+        "Open the page in your browser and save it with the browser extension, "
+        "which sends the page as you see it"
+    )
+    if not get_proxy():
+        advice += (
+            ". If many sites do this, the server's address may be blocked: "
+            "set AMPERSTAND_HTTP_PROXY"
+        )
+    return advice + "."
+
+
 def extract_article(url: str) -> CapturedContent:
     """Fetch a URL and extract its article content as markdown."""
-    downloaded = _fetch_url(url)
+    downloaded, route = _fetch_url(url)
     if not downloaded:
         raise ValueError(f"Failed to fetch URL: {url}")
 
     text, title, author = _extract_pieces(downloaded)
+    tried = [route]
 
-    # Retry through the residential proxy if the direct fetch came back empty,
-    # trivially short, OR looking like a wall/challenge page. The proxy uses
-    # a residential IP and often gets the real content where the datacenter
-    # IP gets fronted by Cloudflare/captcha/etc.
-    needs_retry = (
-        not text
-        or len(text.strip()) < 200
-        or _looks_like_challenge(text, title, downloaded, url=url)
-    )
-    if needs_retry:
-        retry_html = _fetch_via_proxy(url)
-        if retry_html:
-            r_text, r_title, r_author = _extract_pieces(retry_html)
-            retry_is_better = (
-                r_text
-                and not _looks_like_challenge(r_text, r_title, retry_html, url=url)
-                and len(r_text.strip()) > len((text or "").strip())
-            )
-            if retry_is_better:
-                logger.info("extract via proxy improved content for %s", url)
-                downloaded, text, title, author = retry_html, r_text, r_title, r_author
+    # `_fetch_url` stops at the first route that returns any HTML, so a wall
+    # served with 200 OK ends it early. Carry on with the routes it didn't
+    # reach. The proxy uses a residential IP and often gets the real content
+    # where the datacenter IP gets fronted by Cloudflare/captcha/etc; the
+    # browser reads pages that are blank without JavaScript.
+    for next_route, fetch in (
+        (_ROUTE_PROXY, _fetch_via_proxy),
+        (_ROUTE_BROWSER, _try_playwright),
+    ):
+        unusable = not text or _looks_like_challenge(text, title, downloaded, url=url)
+        if not unusable and len(text.strip()) >= 200:
+            break
+        if next_route in tried or _ROUTE_BROWSER in tried:
+            continue
+        # The browser is slow and hungry: skip it for a page that is only
+        # short, and for one the site says doesn't exist.
+        if next_route == _ROUTE_BROWSER and (not unusable or _is_not_found(title)):
+            break
+        retry_html = fetch(url)
+        if not retry_html:
+            continue
+        tried.append(next_route)
+        r_text, r_title, r_author = _extract_pieces(retry_html)
+        retry_is_better = (
+            r_text
+            and not _looks_like_challenge(r_text, r_title, retry_html, url=url)
+            and (unusable or len(r_text.strip()) > len(text.strip()))
+        )
+        if retry_is_better:
+            logger.info("extract via %s improved content for %s", next_route, url)
+            downloaded, text, title, author = retry_html, r_text, r_title, r_author
 
-    if not text:
+    walled = _looks_like_challenge(text, title, downloaded, url=url)
+    if _is_not_found(title) and (walled or not text):
+        raise PageNotFoundError(f'Page not found: {url} answered with "{title}".')
+
+    blank = not text and not title and not _html_marker(text, downloaded)
+    if blank or (not text and not walled):
         raise ValueError(f"Failed to extract content from: {url}")
 
-    if _looks_like_challenge(text, title, downloaded, url=url):
-        raise ValueError(
-            f"Anti-bot wall served for {url} — short body / generic title / "
-            f"captcha-widget HTML. Capture aborted; try again later or via "
-            f"a different network."
+    if walled:
+        reason = _wall_reason(text, title, downloaded)
+        raise CaptureWalledError(
+            f"Anti-bot wall served for {url}: {reason}. "
+            f"Tried: {', '.join(tried)}. {_wall_advice()}",
+            reason=reason,
         )
 
     # Clean up empty image tags and table artifacts

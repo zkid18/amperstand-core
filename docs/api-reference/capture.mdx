@@ -71,6 +71,8 @@ If `persist: false`, `id` / `path` / `body_hash` are `null`.
 - **422** — URL unreachable, content empty, extractor crashed. The capture is queued for retry and `detail` names the job; see [Jobs](/api-reference/jobs).
 - **500** — extracted OK but couldn't write to the vault (rare; usually a permissions issue)
 
+When a site answers with a bot check instead of the article, nothing is saved. `detail` starts with `Anti-bot wall served for`, then names the sign that gave it away and the routes that were tried (`direct`, `proxy`, `headless browser`). A retry uses the same routes, so it often ends the same way. To save the page anyway, open it in your browser and use the [browser extension](/examples/browser-extension): it sends the page as you see it.
+
 ## POST /capture/async
 
 Same request body as `/capture`. Returns immediately with a `job_id`.
