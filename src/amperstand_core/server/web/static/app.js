@@ -5,8 +5,11 @@
  *   #/search?q=...      BM25 search results
  *   #/doc/<id_prefix>   full doc with markdown rendered to HTML
  *
- * Auth: paste AMPERSTAND_API_KEY once, store in localStorage, attach as
- * Bearer to every fetch. 401 → clear + reload.
+ * Auth: enter AMPERSTAND_API_KEY once, store in localStorage, attach as
+ * Bearer to every fetch. 401 → forget it and ask again, saying why.
+ *
+ * Saved docs are other people's HTML. They are shown in a sandboxed frame,
+ * where no script runs.
  */
 
 const KEY_STORAGE = "amperstand_api_key";
@@ -34,31 +37,54 @@ function snippetToSafeHtml(snippet) {
 }
 
 function getKey() {
-  let k = localStorage.getItem(KEY_STORAGE);
-  while (!k) {
-    k = window.prompt("Paste your AMPERSTAND_API_KEY (one-time):");
-    if (k && k.trim()) {
-      localStorage.setItem(KEY_STORAGE, k.trim());
-      k = k.trim();
-      break;
-    }
-    k = null;
-  }
-  return k;
+  return localStorage.getItem(KEY_STORAGE);
 }
 
+// A form in the page, not window.prompt: in-app browsers block prompts, and
+// a prompt has no room to say that the last key was wrong.
+function askForKey(problem) {
+  root().innerHTML = `
+    <form id="keyForm" class="key-form">
+      <h2>Vault key</h2>
+      ${problem ? `<div class="error">${escapeHtml(problem)}</div>` : ""}
+      <p class="muted">The value of <code>AMPERSTAND_API_KEY</code> on your server. This browser remembers it.</p>
+      <input id="keyInput" type="password" autocomplete="off" autocapitalize="off"
+             spellcheck="false" aria-label="Vault key" required>
+      <button type="submit">Open the vault</button>
+    </form>
+  `;
+  document.getElementById("keyForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const key = document.getElementById("keyInput").value.trim();
+    if (!key) return;
+    localStorage.setItem(KEY_STORAGE, key);
+    dispatch();
+  });
+}
+
+const WRONG_KEY =
+  "The server refused this key. It has to be the vault's own key, not the password of a connector or app.";
+
 async function api(path, opts = {}) {
-  const r = await fetch(path, {
+  const key = getKey();
+  if (!key) {
+    askForKey();
+    throw new Error("unauthorized");
+  }
+  // A header can't hold every character, and fetch would fail as if the
+  // server were down.
+  const sendable = /^[\x21-\x7e]+$/.test(key);
+  const r = sendable && await fetch(path, {
     ...opts,
     headers: {
       "Content-Type": "application/json",
       ...(opts.headers || {}),
-      Authorization: "Bearer " + getKey(),
+      Authorization: "Bearer " + key,
     },
   });
-  if (r.status === 401) {
+  if (!sendable || r.status === 401) {
     localStorage.removeItem(KEY_STORAGE);
-    location.reload();
+    askForKey(WRONG_KEY);
     throw new Error("unauthorized");
   }
   return r;
@@ -279,7 +305,6 @@ function renderDoc(doc) {
 
   let bodyHtml = "";
   try {
-    // marked is loaded from CDN; treat output as trusted markdown render of our own data
     bodyHtml = window.marked ? window.marked.parse(doc.body || "") : escapeHtml(doc.body || "");
   } catch (e) {
     bodyHtml = `<pre>${escapeHtml(doc.body || "")}</pre>`;
@@ -297,14 +322,9 @@ function renderDoc(doc) {
       </div>
       <h1>${title}</h1>
       <div class="doc-meta">${metaBits}</div>
-      <div class="doc-body">${bodyHtml}</div>
     </article>
   `;
-
-  // Embedded images use doc-relative links (./{id-slug}/photo.jpg) that the
-  // browser can't fetch directly — the asset route needs a Bearer key. Pull
-  // each one as an authed blob and swap in an object URL.
-  hydrateDocImages(doc.id);
+  showBody(doc.id, bodyHtml);
 
   document.getElementById("doc-delete").addEventListener("click", async () => {
     const confirmMsg = isEmail
@@ -320,12 +340,40 @@ function renderDoc(doc) {
   });
 }
 
+// The text of a doc comes from mails and web pages. In a sandbox without
+// `allow-scripts` nothing in it can run, so it can't reach the stored key.
+// `allow-same-origin` only lets this page look in, to fit the height and fill
+// in the images.
+function showBody(docId, html) {
+  const frame = document.createElement("iframe");
+  frame.className = "doc-frame";
+  frame.title = "Document text";
+  frame.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+  frame.srcdoc = `<!DOCTYPE html><html><head><base target="_blank">
+    <link rel="stylesheet" href="/ui/static/app.css"></head>
+    <body class="framed"><div class="doc-body">${html}</div></body></html>`;
+  frame.addEventListener("load", () => {
+    const inside = frame.contentDocument;
+    if (!inside) return;
+    const fit = () => { frame.style.height = inside.documentElement.offsetHeight + "px"; };
+    fit();
+    new ResizeObserver(fit).observe(inside.documentElement);
+    // Footnotes stay in the frame; every other link opens a new tab.
+    inside.querySelectorAll('a[href^="#"]').forEach((a) => { a.target = "_self"; });
+    // Embedded images use doc-relative links (./{id-slug}/photo.jpg) that the
+    // browser can't fetch directly — the asset route needs a Bearer key. Pull
+    // each one as an authed blob and swap in an object URL.
+    hydrateDocImages(docId, inside);
+  });
+  document.querySelector("article.doc").appendChild(frame);
+}
+
 // Fetch embedded doc images through the authed asset route and swap each
 // <img> src for an object URL. Links are doc-relative: `./{stem}/{file}`
 // or `{stem}/{file}` — we only need the trailing `{file}` for the API path
 // (GET /vault/{id}/assets/{filename}).
-async function hydrateDocImages(docId) {
-  const imgs = Array.from(document.querySelectorAll(".doc-body img"));
+async function hydrateDocImages(docId, within) {
+  const imgs = Array.from(within.querySelectorAll(".doc-body img"));
   for (const img of imgs) {
     const raw = img.getAttribute("src") || "";
     // Leave absolute/data URLs alone — only rewrite our relative asset links.
@@ -390,7 +438,5 @@ addEventListener("DOMContentLoaded", () => {
       location.reload();
     }
   };
-  // Trigger key prompt eagerly so the user knows what's happening
-  getKey();
   dispatch();
 });
