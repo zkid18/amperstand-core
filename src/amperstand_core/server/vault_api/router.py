@@ -23,6 +23,7 @@ from amperstand_core.search import (
 )
 from amperstand_core.search.rerank import section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
+from amperstand_core.store.lift import lift_front_matter
 from amperstand_core.store import (
     Conflict,
     DocMeta,
@@ -332,7 +333,7 @@ def create_doc(
     response: Response,
     store: Annotated[MarkdownStore, Depends(_store_dep)],
 ) -> DocResponse:
-    doc = store.create(payload.body, payload.frontmatter)
+    doc = store.create(*lift_front_matter(payload.body, payload.frontmatter or {}))
     response.headers["ETag"] = doc.meta.content_hash
     return _doc_to_response(doc)
 

@@ -16,6 +16,7 @@ from amperstand_core.server.admin_cli.commands import classifier as classifier_c
 from amperstand_core.server.admin_cli.commands import feeds_sync as feeds_sync_cmd
 from amperstand_core.server.admin_cli.commands import integrity as integrity_cmd
 from amperstand_core.server.admin_cli.commands import reindex as reindex_cmd
+from amperstand_core.server.admin_cli.commands import repair_metadata as repair_metadata_cmd
 from amperstand_core.server.admin_cli.commands import rerank_check as rerank_check_cmd
 from amperstand_core.server.admin_cli.commands import rotate_key as rotate_key_cmd
 from amperstand_core.server.admin_cli.commands import stats as stats_cmd
@@ -183,6 +184,15 @@ def feeds_sync(
 ) -> None:
     """Trigger POST /feeds/sync against the local server (used by amperstand-feed-sync.service)."""
     feeds_sync_cmd.run(_resolve(env_file), base_url=base_url)
+
+
+@app.command(name="repair-metadata")
+def repair_metadata(
+    env_file: EnvFileOpt = None,
+    apply: Annotated[bool, typer.Option("--apply", help="Write the changes. Without it, only list them.")] = False,
+) -> None:
+    """Give docs without a title or type the metadata found at the top of their text."""
+    repair_metadata_cmd.run(_resolve(env_file), apply=apply)
 
 
 @app.command()

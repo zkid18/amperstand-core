@@ -239,7 +239,9 @@ class MarkdownStore:
         body: str,
         frontmatter_in: dict[str, Any] | None = None,
         if_match: str | None = None,
+        captured_at: datetime | None = None,
     ) -> VaultDoc:
+        """Replace the body. `captured_at` corrects the date, which otherwise stays."""
         existing = self.get(doc_id)
         if if_match is not None and if_match != existing.meta.content_hash:
             raise Conflict(
@@ -264,7 +266,7 @@ class MarkdownStore:
             doc_id=doc_id,
             target=target,
             rel_path=existing.meta.path,
-            captured_at=existing.meta.captured_at,
+            captured_at=captured_at or existing.meta.captured_at,
             updated_at=now,
             user_meta=user_meta,
             body=body,
