@@ -148,6 +148,11 @@ def _get_plain_body(msg: EmailMessage) -> str | None:
     return None
 
 
+_HIDDEN_STYLE = re.compile(r"display:\s*none|max-height:\s*0(?![.\d])")
+_CLIPPED_STYLE = re.compile(r"overflow:\s*hidden")
+_PREVIEW_WORDS = 60
+
+
 def _html_to_clean_markdown(html: str) -> str:
     """Convert newsletter HTML to clean markdown, stripping email cruft."""
     soup = BeautifulSoup(html, "html.parser")
@@ -159,8 +164,13 @@ def _html_to_clean_markdown(html: str) -> str:
     # Remove hidden preheader/preview text (Ghost, Substack, Mailchimp)
     for tag in soup.find_all(attrs={"class": re.compile(r"preheader|preview-text")}):
         tag.decompose()
-    for tag in soup.find_all(style=re.compile(r"display:\s*none|max-height:\s*0|overflow:\s*hidden")):
+    for tag in soup.find_all(style=_HIDDEN_STYLE):
         tag.decompose()
+    # `overflow: hidden` marks some previews too, but layouts put it around
+    # whole posts and pictures.
+    for tag in soup.find_all(style=_CLIPPED_STYLE):
+        if not tag.decomposed and not tag.find("img") and len(tag.get_text(" ").split()) <= _PREVIEW_WORDS:
+            tag.decompose()
 
     # Remove email header chrome (Ghost: site logo, title, byline, feature image)
     # Use class_ for exact CSS class matching (avoids "header" matching "header-anchor-post")
@@ -243,9 +253,8 @@ def _clean_markdown(md: str) -> str:
     """Clean up converted markdown — remove email footer cruft."""
     lines = md.split("\n")
     cleaned = []
-    skip_from_here = False
 
-    for line in lines:
+    for i, line in enumerate(lines):
         lower = line.lower().strip()
 
         # These links are commonly placed in the preheader, before the actual
@@ -259,22 +268,10 @@ def _clean_markdown(md: str) -> str:
         if "forwarded this newsletter" in lower or "forwarded this email" in lower:
             continue
 
-        # Stop at common email footer markers
-        if any(marker in lower for marker in [
-            "unsubscribe",
-            "update your preferences",
-            "manage your subscription",
-            "email preferences",
-            "you are receiving this",
-            "this email was sent",
-            "to stop receiving",
-            "if you no longer wish",
-        ]):
-            skip_from_here = True
-            continue
-
-        if skip_from_here:
-            continue
+        if _is_footer_marker(line):
+            if _is_mostly_done(cleaned, lines[i + 1:]):
+                break
+            continue  # above or inside the text: drop the line, keep the rest
 
         cleaned.append(line)
 
@@ -288,6 +285,38 @@ def _clean_markdown(md: str) -> str:
     while lines_out and _is_footer_cruft(lines_out[-1]):
         lines_out.pop()
     return "\n".join(lines_out).strip()
+
+
+_FOOTER_MARKERS = (
+    "unsubscribe",
+    "update your preferences",
+    "manage your subscription",
+    "email preferences",
+    "you are receiving this",
+    "this email was sent",
+    "to stop receiving",
+    "if you no longer wish",
+)
+_FOOTER_LINE_WORDS = 40
+
+
+def _words(lines: list[str]) -> int:
+    """Without link and image addresses, which are most of a footer."""
+    return len(re.sub(r"\]\([^)]*\)", "]", " ".join(lines)).split())
+
+
+def _is_footer_marker(line: str) -> bool:
+    """A short line with one of the phrases. A long one is a paragraph that
+    happens to talk about unsubscribing."""
+    lower = line.lower()
+    return any(m in lower for m in _FOOTER_MARKERS) and _words([line]) <= _FOOTER_LINE_WORDS
+
+
+def _is_mostly_done(before: list[str], after: list[str]) -> bool:
+    """Is what follows a marker the footer, and not the article itself?"""
+    rest = _words(after)
+    done = _words(before)
+    return rest * 4 <= done or (rest <= 150 and rest <= done)
 
 
 _ADDRESS_RE = re.compile(r"\d+\s+\w+.*(road|street|st|ave|blvd|suite|ste|po box)", re.IGNORECASE)
@@ -338,6 +367,7 @@ def _parse_date(date_header: str) -> datetime:
         parsed = email.utils.parsedate_to_datetime(date_header)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed
+        # UTC, because everything downstream writes it with a "Z".
+        return parsed.astimezone(timezone.utc)
     except Exception:
         return datetime.now(timezone.utc)
