@@ -6,7 +6,6 @@ import imaplib
 import logging
 import threading
 import time
-from datetime import timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable, Generator
@@ -300,8 +299,7 @@ def _handle(
     try:
         msg = parse_raw_to_message(raw)
         content = extract_from_message(msg)
-        sent = content.captured_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        state.last_message_at = max(state.last_message_at or "", min(sent, now_iso()))
+        state.saw_mail(content.captured_at)
         if email_filter and not email_filter(msg):
             state.retry.pop(str(uid), None)
             return

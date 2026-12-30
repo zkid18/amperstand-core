@@ -31,6 +31,7 @@ The core ships these units in `deploy/systemd/`, all using the same hardening pr
 | `amperstand-vault-watcher.service` | Watchdog-driven re-index of hand-edited markdown | core |
 | `amperstand-feed-sync.service` + `.timer` | Periodic RSS sync (runs `amperstand-admin feeds-sync`) | core |
 | `amperstand-email-watch.service` | Watches every mail account (runs `amperstand-admin mail-watch`), persists via the server's API. Check it with [`mail-status`](/admin-cli) | core |
+| `amperstand-check-sources.service` + `.timer` | Checks every source and [alerts](/configuration#alerts) when one stops | core |
 | `amperstand-tg-bot.service` | Telegram bot. Ships from the `amperstand-bot` repo, not core. Drop it into `/etc/systemd/system/` after cloning that repo. | bot repo |
 
 Common hardening flags:

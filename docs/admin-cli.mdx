@@ -153,7 +153,7 @@ amperstand-admin mail-status
 ```
 
 - `ok`: checked in the last half hour, and mail is arriving.
-- `quiet`: checked, but no mail of any kind for two days.
+- `quiet`: checked, but no mail of any kind for longer than usual in that mailbox. For daily mail that is two days.
 - `failing`: the last attempt ended in the error shown. The watcher keeps trying.
 - `stopped`: nothing has checked it for half an hour.
 
@@ -167,6 +167,17 @@ amperstand-admin mail-resync --since 2026-01-01 --account personal    # one of t
 ```
 
 The running watcher picks the request up on its next check and goes through all mail since that date, read or unread. Mail that is already in the vault is recognised and not saved twice.
+
+### `check-sources` — alert when something stops coming in
+
+Run every 15 minutes by `amperstand-check-sources.timer`, apart from the processes it checks.
+
+```bash
+amperstand-admin check-sources --dry-run   # print what is wrong now, send nothing
+amperstand-admin check-sources --test      # send one test alert
+```
+
+See [Alerts](/configuration#alerts) for what is checked and where alerts go.
 
 ### `classifier` — retrain the newsletter filter
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from amperstand_core import imap
-from amperstand_core.mail_state import MailboxState, health, read_all
+from amperstand_core.mail_state import MailboxState, health, quiet_after, read_all
 
 from tests.fake_imap import FakeMailbox
 
@@ -212,11 +212,26 @@ def test_health() -> None:
 
     assert h() == "stopped"
     assert h(last_check_at=ago(minutes=1), last_message_at=ago(hours=5)) == "ok"
-    assert h(last_check_at=ago(minutes=1), last_message_at=ago(days=3)) == "quiet"
+    assert h(last_check_at=ago(minutes=1), last_message_at=ago(days=4)) == "quiet"
     assert h(last_check_at=ago(hours=2), last_message_at=ago(hours=5)) == "stopped"
     assert h(last_check_at=ago(hours=2), last_error_at=ago(minutes=3)) == "failing"
     assert h(last_check_at=ago(minutes=1), last_error_at=ago(hours=1),
              last_message_at=ago(hours=1)) == "ok"
+
+
+def test_quiet_means_quieter_than_usual() -> None:
+    def usual(step: list[int]) -> int:
+        day, days = datetime(2026, 1, 5), []  # a Monday
+        for i in range(30):
+            days.append(day.date().isoformat())
+            day += timedelta(days=step[i % len(step)])
+        return quiet_after(days).days
+
+    assert usual([1]) == 2
+    assert usual([1, 1, 1, 1, 3]) == 4  # weekdays only
+    assert usual([7]) == 8
+    assert usual([1] * 29 + [20]) == 2  # one outage doesn't make outages usual
+    assert quiet_after([]).days == 3
 
 
 def test_an_outage_of_the_server_costs_no_mail(w: Watch) -> None:

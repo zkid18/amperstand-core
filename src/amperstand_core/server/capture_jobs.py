@@ -224,6 +224,16 @@ class JobStore:
                 (STATUS_DONE, _now(), doc_id, doc_path, body_hash, job_id),
             )
 
+    def last_finished(self, limit: int) -> list[tuple[str, str | None]]:
+        """(status, error) of the newest jobs that ended, newest first."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT status, error FROM jobs WHERE status IN (?, ?)"
+                " ORDER BY completed_at DESC, id DESC LIMIT ?",
+                (STATUS_DONE, STATUS_FAILED, limit),
+            ).fetchall()
+        return [(r["status"], r["error"]) for r in rows]
+
     def mark_failed(self, job_id: str, error: str) -> None:
         """Terminal failure — no further retries."""
         with self._write_lock, self._conn() as conn:

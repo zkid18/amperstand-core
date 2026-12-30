@@ -15,7 +15,7 @@
 #   4. Optionally prompt for OPENAI_API_KEY (Enter to skip).
 #   5. Clone the amperstand CLI from GitHub (if absent).
 #   6. Build venv, install amperstand-core + amperstand CLI editable.
-#   7. Install + enable systemd units (server, vault-watcher, feed-sync.timer).
+#   7. Install + enable systemd units (server, vault-watcher, feed-sync.timer, check-sources.timer).
 #      Email-watch unit is installed but stays disabled until you run
 #      `sudo -H -u amperstand amperstand-admin mail-add` to configure IMAP creds.
 #   8. Configure Caddy (http-only by default; bundled Caddyfile.tls for later).
@@ -212,16 +212,19 @@ for unit in \
     amperstand-vault-watcher.service \
     amperstand-feed-sync.service \
     amperstand-feed-sync.timer \
-    amperstand-email-watch.service
+    amperstand-email-watch.service \
+    amperstand-check-sources.service \
+    amperstand-check-sources.timer
 do
     install -m 0644 "${CORE_REPO}/deploy/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 systemctl daemon-reload
 
-echo "==> Enabling units (server, vault-watcher, feed-sync.timer)"
+echo "==> Enabling units (server, vault-watcher, feed-sync.timer, check-sources.timer)"
 systemctl enable amperstand-server.service
 systemctl enable amperstand-vault-watcher.service
 systemctl enable amperstand-feed-sync.timer
+systemctl enable amperstand-check-sources.timer
 
 # Email-watch deliberately left disabled — needs IMAP creds first.
 # User enables manually after running `amperstand-admin mail-add`.
@@ -252,6 +255,7 @@ echo "==> Starting amperstand-server"
 systemctl restart amperstand-server.service
 systemctl start amperstand-vault-watcher.service
 systemctl start amperstand-feed-sync.timer
+systemctl start amperstand-check-sources.timer
 
 echo "==> Waiting for /health (up to 30s)"
 for i in $(seq 1 30); do

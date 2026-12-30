@@ -397,6 +397,10 @@ class MarkdownStore:
         """(type, number of docs, newest captured_at) for every doc type."""
         return self._meta_index.newest_by_type()
 
+    def capture_days(self, content_type: str) -> list[str]:
+        """The last days (YYYY-MM-DD) with a doc of this type, oldest first."""
+        return self._meta_index.capture_days(content_type)
+
     def find_by_source(self, source: str) -> DocMeta | None:
         """Return DocMeta for the first doc with this source URL, or None.
 

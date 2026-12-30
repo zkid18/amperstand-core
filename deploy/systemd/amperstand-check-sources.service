@@ -1,0 +1,24 @@
+[Unit]
+Description=Amperstand source check: alerts when mail, feeds or saving stop (fired by amperstand-check-sources.timer)
+After=network-online.target
+Wants=network-online.target
+# No Requires= on the server: this has to run when the server is down.
+
+[Service]
+Type=oneshot
+User=amperstand
+Group=amperstand
+WorkingDirectory=/var/lib/amperstand
+EnvironmentFile=/etc/amperstand/env
+ExecStart=/opt/amperstand/venv/bin/amperstand-admin check-sources
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/amperstand

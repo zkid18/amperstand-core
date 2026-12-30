@@ -32,6 +32,30 @@ The server reads its configuration from environment variables (typically via `/e
 
 Bumping `AMPERSTAND_CAPTURE_WORKERS` above 2–3 on a small droplet will trip the OOM-killer during a YouTube burst. Leave it at 1 unless you've sized for it.
 
+## Alerts
+
+`amperstand-check-sources.timer` looks at every source each 15 minutes and sends one message when something stops working, and one when it works again. A problem has to last for two checks before it is sent. Alerts name the mailbox or feed, never a mail's subject or content.
+
+| It alerts when | |
+| --- | --- |
+| A mailbox | can't be read (login, connection), is no longer checked, or is quiet for longer than usual there |
+| A feed | fails to sync; or no feed was synced for three hours |
+| Saving links | failed five times in a row |
+| Newsletters | stopped arriving for longer than usual, although the mailboxes work |
+| The server or a service | doesn't answer, or is enabled and not running |
+
+| Variable | Default | What |
+| --- | --- | --- |
+| `AMPERSTAND_ALERTS` | see below | `telegram`, `webhook` or `log` |
+| `TELEGRAM_BOT_TOKEN` | the bot's own | Bot that sends the alerts |
+| `AMPERSTAND_ALERT_TELEGRAM_CHATS` | `BOT_ALLOWED_USER_IDS` | Chat ids that receive them, separated by commas |
+| `AMPERSTAND_ALERT_WEBHOOK_URL` | none | Receives `{"text": "..."}` as JSON |
+| `AMPERSTAND_ALERT_TYPES` | `newsletter` | Document types expected to keep coming. Add `rss` or `video` if you want to hear about those |
+
+With no `AMPERSTAND_ALERTS`, alerts go by Telegram when the [bot](/examples/telegram-bot) is set up on the same server, else to the webhook if there is one, else to the log (`journalctl -u amperstand-check-sources`).
+
+The check runs on the server, so it can't tell you that the whole machine is down.
+
 ## YouTube
 
 | Variable | Default | What |

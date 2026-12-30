@@ -12,6 +12,7 @@ from typing import Annotated
 import typer
 
 from amperstand_core.server.admin_cli.commands import backup as backup_cmd
+from amperstand_core.server.admin_cli.commands import check_sources as check_sources_cmd
 from amperstand_core.server.admin_cli.commands import classifier as classifier_cmd
 from amperstand_core.server.admin_cli.commands import feeds_sync as feeds_sync_cmd
 from amperstand_core.server.admin_cli.commands import integrity as integrity_cmd
@@ -184,6 +185,19 @@ def feeds_sync(
 ) -> None:
     """Trigger POST /feeds/sync against the local server (used by amperstand-feed-sync.service)."""
     feeds_sync_cmd.run(_resolve(env_file), base_url=base_url)
+
+
+@app.command(name="check-sources")
+def check_sources(
+    env_file: EnvFileOpt = None,
+    base_url: Annotated[
+        str, typer.Option("--base-url", help="Local server URL.")
+    ] = "http://127.0.0.1:8765",
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print problems, send nothing.")] = False,
+    test: Annotated[bool, typer.Option("--test", help="Send one test alert and stop.")] = False,
+) -> None:
+    """Alert when a source goes quiet, keeps failing or stops (amperstand-check-sources.timer)."""
+    check_sources_cmd.run(_resolve(env_file), base_url=base_url, dry_run=dry_run, test=test)
 
 
 @app.command(name="mail-watch")
