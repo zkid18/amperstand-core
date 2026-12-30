@@ -52,6 +52,15 @@ def stats(env_file: EnvFileOpt = None) -> None:
     stats_cmd.run(_resolve(env_file))
 
 
+@app.command(name="repair-metadata")
+def repair_metadata(
+    env_file: EnvFileOpt = None,
+    apply: Annotated[bool, typer.Option("--apply", help="Write the changes. Without it, only list them.")] = False,
+) -> None:
+    """Give docs without a title or type the metadata found at the top of their text."""
+    repair_metadata_cmd.run(_resolve(env_file), apply=apply)
+
+
 @app.command(name="rotate-key")
 def rotate_key(
     env_file: EnvFileOpt = None,
@@ -184,15 +193,6 @@ def feeds_sync(
 ) -> None:
     """Trigger POST /feeds/sync against the local server (used by amperstand-feed-sync.service)."""
     feeds_sync_cmd.run(_resolve(env_file), base_url=base_url)
-
-
-@app.command(name="repair-metadata")
-def repair_metadata(
-    env_file: EnvFileOpt = None,
-    apply: Annotated[bool, typer.Option("--apply", help="Write the changes. Without it, only list them.")] = False,
-) -> None:
-    """Give docs without a title or type the metadata found at the top of their text."""
-    repair_metadata_cmd.run(_resolve(env_file), apply=apply)
 
 
 @app.command()
