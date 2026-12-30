@@ -19,7 +19,7 @@ from amperstand_core.backend import BackendError, HTTPBackend, VaultBackend
 from amperstand_core.mail_accounts import MailSettings
 from amperstand_core.mail_state import health, read_all, state_dir
 from amperstand_core.models import CapturedContent
-from amperstand_core.newsletter_filter import get_sender_email, is_newsletter
+from amperstand_core.newsletter_filter import get_sender_email, notification_reason, verdict
 from amperstand_core.server.admin_cli.config import AdminConfig
 
 logger = logging.getLogger("amperstand.mail")
@@ -67,10 +67,15 @@ def chooser(settings: MailSettings, account: str):
 
     def wanted(msg: EmailMessage) -> bool:
         sender = get_sender_email(msg)
-        if settings.always_saved(sender) or is_newsletter(msg):
-            return True
-        logger.info("[%s] skipped mail from %s: not a newsletter", account, sender)
-        return False
+        # Not even from the allowlist: an early version of the CLI put every
+        # sender on it that got through once.
+        reason = notification_reason(msg)
+        keep = reason is None and settings.always_saved(sender)
+        if reason is None and not keep:
+            keep, reason = verdict(msg)
+        if not keep:
+            logger.info("[%s] skipped mail from %s: %s", account, sender, reason)
+        return keep
 
     return wanted
 

@@ -116,7 +116,7 @@ def test_skipped_mail_is_logged_without_its_subject(home: Path, caplog: pytest.L
     from amperstand_core.email_parser import parse_raw_to_message as parse
     assert wanted(parse(mail("Weekly")))  # its domain is on the allowlist
     assert not wanted(parse(mail("Your private invoice", sender="Bob <bob@people.example>")))
-    assert "[main] skipped mail from bob@people.example" in caplog.text
+    assert "[main] skipped mail from bob@people.example: not a mailing list" in caplog.text
     assert "invoice" not in caplog.text
 
 

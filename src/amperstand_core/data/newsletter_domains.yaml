@@ -36,3 +36,31 @@ newsletter_domains:
 promo_domains:
   - klaviyomail.com
   - shopifyemail.com
+
+# Services that write to you about an event, a task or a code review. They
+# send a List-Id and full sentences like a newsletter does, so the classifier
+# can't tell them apart. Hard-REJECTED, even for a sender on the allowlist.
+# To keep one of them after all, list it under newsletter_domains in your
+# own file.
+notification_domains:
+  # code and tasks
+  - github.com
+  - gitlab.com
+  - bitbucket.org
+  - atlassian.net
+  - atlassian.com
+  - linear.app
+  - asana.com
+  - trello.com
+  - sentry.io
+  # events
+  - meetup.com
+  - eventbrite.com
+  - eventbriteemail.com
+  - doorkeeper.jp
+  - connpass.com
+  - peatix.com
+  - lu.ma
+  - luma-mail.com
+  - calendly.com
+  - calendar.google.com

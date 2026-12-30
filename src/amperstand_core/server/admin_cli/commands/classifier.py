@@ -307,9 +307,10 @@ def run_domains(config: AdminConfig) -> None:
 
     _section("newsletter_domains (hard ACCEPT)", d.newsletter_domains, "newsletter")
     _section("promo_domains (hard REJECT)", d.promo_domains, "promo")
+    _section("notification_domains (hard REJECT)", d.notification_domains, "notification")
 
     print(
-        "Add domains to the user file under `newsletter_domains:` or "
-        "`promo_domains:`.\nMerge is ADDITIVE — to remove a bundled default, "
+        "Add domains to the user file under `newsletter_domains:`, "
+        "`promo_domains:` or `notification_domains:`.\nMerge is ADDITIVE — to remove a bundled default, "
         "edit the bundled file and redeploy."
     )

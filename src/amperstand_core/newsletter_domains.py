@@ -42,6 +42,7 @@ class DomainLists:
 
     newsletter_domains: frozenset[str]
     promo_domains: frozenset[str]
+    notification_domains: frozenset[str] = frozenset()
     sources: dict[str, str] = field(default_factory=dict)
     bundled_path: Path = field(default_factory=lambda: BUNDLED_YAML)
     user_path: Path | None = None
@@ -101,9 +102,19 @@ def load_domains() -> DomainLists:
             sources[f"promo:{d}"] = "user"
         promos.add(d)
 
+    # A domain the user listed as a newsletter is never a notification.
+    wanted = set(_normalize(user.get("newsletter_domains")))
+    notifications: set[str] = set()
+    for origin, listed in (("bundled", bundled), ("user", user)):
+        for d in _normalize(listed.get("notification_domains")):
+            if d not in wanted:
+                sources.setdefault(f"notification:{d}", origin)
+                notifications.add(d)
+
     return DomainLists(
         newsletter_domains=frozenset(newsletters),
         promo_domains=frozenset(promos),
+        notification_domains=frozenset(notifications),
         sources=sources,
         bundled_path=BUNDLED_YAML,
         user_path=user_path if user_path.exists() else None,

@@ -177,6 +177,15 @@ amperstand-admin classifier diff             # per-example holdout disagreements
 amperstand-admin classifier domains          # effective allowlist/blocklist (bundled + user override)
 ```
 
+What the filter does with a mail, in order: notifications and invites are skipped (GitHub, Meetup, calendar files and the like), then promo domains and `noreply@`; mail from newsletter platforms is kept; other mailing lists go to the classifier; everything else is skipped. Each skip is one line in `journalctl -u amperstand-email-watch`, with the sender and the reason.
+
+To change it, put domains in `/var/lib/amperstand/vault/.classifier/newsletter_domains.yaml` and restart the watcher:
+
+```yaml
+notification_domains: [events.example]   # never save
+newsletter_domains: [letters.example]    # always save
+```
+
 Used to evolve the IMAP newsletter classifier from your delete-feedback. See `src/amperstand_core/newsletter_classifier.py` for the model details. Read-only operations (`diff`, `domains`) are safe to run any time.
 
 ## What this command set is NOT
