@@ -132,6 +132,42 @@ amperstand-admin feeds-sync --base-url http://127.0.0.1:9000   # if you've recon
 
 You'd typically only run this by hand if you want to kick a sync between the cron's scheduled runs.
 
+### `mail-add` and `mail-remove` — mail accounts to watch
+
+```bash
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-add
+# asks for the IMAP server, address and app password, and tries them before saving
+sudo systemctl restart amperstand-email-watch
+```
+
+Run `mail-add` again with the same address to change its password. Accounts live in `~amperstand/.amperstand/config.json`, readable only by the service user. The watcher itself is `amperstand-admin mail-watch`, run by `amperstand-email-watch.service`.
+
+### `mail-status` — is every mailbox still delivering?
+
+```bash
+amperstand-admin mail-status
+# personal (INBOX on imap.mail.example): ok
+#   last check    2026-01-05T09:00:12Z
+#   newest mail   2026-01-05T08:41:00Z
+#   last saved    2026-01-05T08:41:03Z
+```
+
+- `ok`: checked in the last half hour, and mail is arriving.
+- `quiet`: checked, but no mail of any kind for two days.
+- `failing`: the last attempt ended in the error shown. The watcher keeps trying.
+- `stopped`: nothing has checked it for half an hour.
+
+`GET /sync/status` returns the same for mailboxes, plus RSS feeds and the newest document of each type.
+
+### `mail-resync` — go back and pick up missed mail
+
+```bash
+amperstand-admin mail-resync --since 2026-01-01                       # every mailbox
+amperstand-admin mail-resync --since 2026-01-01 --account personal    # one of them
+```
+
+The running watcher picks the request up on its next check and goes through all mail since that date, read or unread. Mail that is already in the vault is recognised and not saved twice.
+
 ### `classifier` — retrain the newsletter filter
 
 ```bash

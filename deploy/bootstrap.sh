@@ -17,7 +17,7 @@
 #   6. Build venv, install amperstand-core + amperstand CLI editable.
 #   7. Install + enable systemd units (server, vault-watcher, feed-sync.timer).
 #      Email-watch unit is installed but stays disabled until you run
-#      `sudo -u amperstand amperstand email setup` to configure IMAP creds.
+#      `sudo -H -u amperstand amperstand-admin mail-add` to configure IMAP creds.
 #   8. Configure Caddy (http-only by default; bundled Caddyfile.tls for later).
 #   9. Open ports 22/80/443 in UFW.
 #  10. Start amperstand-server, wait for /health, print summary.
@@ -224,7 +224,7 @@ systemctl enable amperstand-vault-watcher.service
 systemctl enable amperstand-feed-sync.timer
 
 # Email-watch deliberately left disabled — needs IMAP creds first.
-# User enables manually after running `amperstand email setup`.
+# User enables manually after running `amperstand-admin mail-add`.
 
 # ── 8. caddy ───────────────────────────────────────────────────────
 
@@ -276,7 +276,7 @@ echo "  Admin:       sudo -u ${SERVICE_USER} ${VENV_DIR}/bin/amperstand-admin st
 echo
 echo "  Optional:"
 echo "    Email watcher (newsletters → vault):"
-echo "      sudo -u ${SERVICE_USER} ${VENV_DIR}/bin/amperstand email setup"
+echo "      sudo -H -u ${SERVICE_USER} ${VENV_DIR}/bin/amperstand-admin mail-add"
 echo "      sudo systemctl enable --now amperstand-email-watch"
 echo
 echo "    TLS / domain (when you have one):"
