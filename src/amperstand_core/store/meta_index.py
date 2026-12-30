@@ -16,7 +16,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from amperstand_core.store.errors import StoreError
 
@@ -156,6 +156,7 @@ class MetaIndex:
         cursor_id: str | None = None,
         limit: int = 100,
         order: str = "updated",
+        ids: Sequence[str] | None = None,
     ) -> list[tuple]:
         """Return up to `limit` rows ordered by (<order_col> DESC, id DESC).
 
@@ -177,6 +178,10 @@ class MetaIndex:
             cur = _iso(cursor_ts)
             clauses.append(f"({col} < ? OR ({col} = ? AND id < ?))")
             params.extend([cur, cur, cursor_id])
+
+        if ids is not None:
+            clauses.append("id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(ids)))
 
         sql = (
             "SELECT id, path, title, source, content_type, captured_at,"

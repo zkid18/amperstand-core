@@ -29,6 +29,7 @@ from typing import Sequence
 from amperstand_core.embeddings import EMBED_DIM, LEGACY_SIGNATURE, EmbedSignature
 from amperstand_core.search.errors import SearchError
 from amperstand_core.search.models import Section, SearchResult
+from amperstand_core.search.text import searchable_text
 
 logger = logging.getLogger(__name__)
 
@@ -90,10 +91,13 @@ def section_text_for_embedding(section: Section) -> str:
     enclosing doc title + heading hierarchy. Helps disambiguation:
     "## Pricing" inside "Stripe vs Adyen" embeds differently from
     "## Pricing" inside "Why we picked Notion".
+
+    Link targets are left out: in a newsletter they can use up the model's
+    token window before the prose starts.
     """
     breadcrumb = " > ".join(section.path) if section.path else ""
     head = breadcrumb if breadcrumb else (section.title or "")
-    body = section.body.strip()
+    body = searchable_text(section.body).strip()
     if head:
         return f"{head}\n\n{body}"
     return body
@@ -373,7 +377,15 @@ class VectorIndex:
             return mean
         return [x / norm for x in mean]
 
-    def search(self, query_embedding: list[float], *, limit: int = 20) -> list[SearchResult]:
+    def search(
+        self,
+        query_embedding: list[float],
+        *,
+        limit: int = 20,
+        doc_ids: Sequence[str] | None = None,
+    ) -> list[SearchResult]:
+        """Nearest sections. With `doc_ids`, the nearest among those docs:
+        the restriction applies before the KNN cut, not to its result."""
         if not 1 <= limit <= 1000:
             raise SearchError("limit out of range (1..1000)")
         stored_dim = self.mismatch.stored.dim if self.mismatch else self.dim
@@ -381,13 +393,20 @@ class VectorIndex:
             raise SearchError(
                 f"query embedding has {len(query_embedding)} dims, expected {stored_dim}"
             )
+        condition, params = "", []
+        if doc_ids is not None:
+            condition = (
+                " AND v.rowid IN (SELECT rowid FROM vec_section_meta "
+                "WHERE doc_id IN (SELECT value FROM json_each(?)))"
+            )
+            params = [json.dumps(list(doc_ids))]
         rows = self._conn.execute(
             "SELECT v.rowid, m.doc_id, m.section_title, m.section_path, v.distance "
             " FROM vec_sections v "
             " JOIN vec_section_meta m ON m.rowid = v.rowid "
-            " WHERE v.embedding MATCH ? AND k = ? "
+            f" WHERE v.embedding MATCH ? AND k = ?{condition}"
             " ORDER BY v.distance",
-            (_vector_to_blob(query_embedding), limit),
+            (_vector_to_blob(query_embedding), limit, *params),
         ).fetchall()
         results: list[SearchResult] = []
         for _rowid, doc_id, title, path_json, distance in rows:

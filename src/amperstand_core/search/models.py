@@ -34,3 +34,9 @@ class SearchResult:
 
     score: float
     """Raw BM25 score from FTS5; lower = better."""
+
+    matches: int = 1
+    """How many of the doc's sections matched, when results are one per doc."""
+
+    rowid: int | None = field(default=None, compare=False, repr=False)
+    """FTS row, so a snippet can be added after ranking. None for vector hits."""

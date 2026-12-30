@@ -7,9 +7,12 @@ from pathlib import Path
 import pytest
 
 from amperstand_core.search import (
+    DocInfo,
     SearchError,
+    SearchFilters,
     SearchIndex,
     SearchIndexer,
+    SearchResult,
     parse_sections,
 )
 from amperstand_core.search.parser import Section
@@ -281,6 +284,130 @@ def test_substring_mode_handles_fts5_operator_chars(index: SearchIndex) -> None:
     )
     results = index.search("brazilian funk, miami bass", mode="substring")
     assert isinstance(results, list)
+
+
+# ── keyword mode ────────────────────────────────────────────────────
+
+
+def _titles(hits) -> list[str | None]:
+    return [h.section_title for h in hits]
+
+
+@pytest.fixture
+def posts(index: SearchIndex) -> SearchIndex:
+    def add(doc_id: str, title: str, author: str, date: str, *sections: tuple[str, str]) -> None:
+        index.upsert_doc_sections(
+            doc_id,
+            [Section(title=t, level=2, path=[title, t], body=b) for t, b in sections],
+            DocInfo(doc_id, title=title, author=author, type="newsletter",
+                    captured_at=date, author_key=author.lower()),
+        )
+
+    add("old", "Predictions for 2025", "Ada Park", "2024-12-20T09:00:00Z",
+        ("Pricing", "usage pricing wins"), ("Teams", "sales teams shrink"), ("Funds", "funds shrink"))
+    add("new", "What I expect in 2027", "Ada Park", "2026-12-20T09:00:00Z",
+        ("Pricing", "outcome pricing wins"))
+    add("other", "Anna's notes", "Bo Lindqvist", "2026-12-21T09:00:00Z",
+        ("Go-to-market", "a go-to-market motion, step by step"))
+    return index
+
+
+@pytest.mark.parametrize("query", [
+    "Anna's notes", "Anna’s notes", "notes: step", "step (by) step?", "go-to-market", "step, notes!",
+    "notes AND step", "a/b step @notes", "“by step” notes", 'notes "step',
+])
+def test_keyword_mode_survives_punctuation(posts: SearchIndex, query: str) -> None:
+    posts.search(query, mode="keyword")  # must not raise
+
+
+def test_keyword_mode_needs_every_word_but_not_in_the_body(posts: SearchIndex) -> None:
+    # 2027 is only in the doc title, Park only in the author.
+    assert [h.doc_id for h in posts.search("pricing 2027 park", mode="keyword")] == ["new"]
+    assert posts.search("pricing 2031", mode="keyword") == []
+
+
+def test_keyword_mode_phrase_exclude_or_and_prefix(posts: SearchIndex) -> None:
+    assert _titles(posts.search('"teams shrink"', mode="keyword")) == ["Teams"]
+    assert posts.search('"shrink teams"', mode="keyword") == []
+    assert _titles(posts.search("shrink -funds", mode="keyword")) == ["Teams"]
+    assert set(_titles(posts.search("outcome OR funds", mode="keyword"))) == {"Pricing", "Funds"}
+    assert _titles(posts.search("outc*", mode="keyword")) == ["Pricing"]
+    with pytest.raises(SearchError):
+        posts.search("-funds", mode="keyword")
+
+
+def test_words_match_their_other_forms(posts: SearchIndex) -> None:
+    assert posts.search("prediction price", mode="keyword")[0].doc_id == "old"
+
+
+def test_any_mode_treats_operator_words_as_text(posts: SearchIndex) -> None:
+    assert posts.search("NOT AND NEAR pricing", mode="any")
+
+
+# ── filters, grouping, doc info ─────────────────────────────────────
+
+
+def test_filters_narrow_by_date_author_and_type(posts: SearchIndex) -> None:
+    def ids(**kw) -> set[str]:
+        found = posts.search("pricing teams step", mode="any", filters=SearchFilters.build(**kw))
+        return {h.doc_id for h in found}
+
+    assert ids() == {"old", "new", "other"}
+    assert ids(since="2026-12-21") == {"other"}
+    assert ids(until="2026-12-20") == {"old", "new"}
+    assert ids(author="ada") == {"old", "new"}
+    assert ids(author="park ADA", since="2026-01-01") == {"new"}
+    assert ids(author=["lindqvist", "nobody"]) == {"other"}
+    assert ids(type="Newsletter") == {"old", "new", "other"}
+    assert ids(type="video") == set()
+
+
+def test_one_per_doc_keeps_the_best_section_and_counts_the_rest(posts: SearchIndex) -> None:
+    hits = posts.search("shrink", mode="any", one_per_doc=True)
+    assert [(h.doc_id, h.matches) for h in hits] == [("old", 2)]
+
+
+def test_bodies_are_indexed_without_link_targets(index: SearchIndex) -> None:
+    index.upsert_doc_sections("d", [Section(None, 0, [], "[read](https://t.example/abc123) on")])
+    assert index.search("abc123", mode="keyword") == []
+    assert index.search("read", mode="keyword")[0].snippet == "<mark>read</mark> on"
+
+
+def test_vector_hits_get_a_snippet(posts: SearchIndex) -> None:
+    hit = SearchResult("old", "Teams", ["Predictions for 2025", "Teams"], "", 0.1)
+    assert posts.add_snippets("anything", [hit])[0].snippet == "sales teams shrink"
+
+
+def test_authors_are_counted(posts: SearchIndex) -> None:
+    assert posts.authors(SearchFilters())[0] == {
+        "author": "Ada Park", "docs": 2, "last_captured": "2026-12-20T09:00:00Z",
+    }
+
+
+def test_delete_doc_forgets_its_info(posts: SearchIndex) -> None:
+    posts.delete_doc("other")
+    assert posts.doc_info(["other", "new"]).keys() == {"new"}
+
+
+def test_an_index_from_the_previous_version_is_emptied_for_a_rebuild(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "search.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '1');
+        CREATE VIRTUAL TABLE sections USING fts5(doc_id UNINDEXED, section_path UNINDEXED,
+            section_title, section_body, content_hash UNINDEXED);
+        CREATE TABLE doc_sections (doc_id TEXT NOT NULL, rowid INTEGER NOT NULL);
+        INSERT INTO sections VALUES ('d', '[]', '', 'old text', 'h');
+        INSERT INTO doc_sections VALUES ('d', 1);
+    """)
+    conn.close()
+    index = SearchIndex(path)
+    assert index.is_empty()
+    index.upsert_doc_sections("d", [Section(None, 0, [], "new text")])
+    assert index.search("text", mode="keyword")[0].doc_id == "d"
 
 
 def test_is_empty_flips_after_first_upsert(index: SearchIndex) -> None:

@@ -164,7 +164,7 @@ async function viewSearch(query) {
   try {
     r = await api("/vault/search", {
       method: "POST",
-      body: JSON.stringify({ q: query, limit: 30, mode: "any" }),
+      body: JSON.stringify({ q: query, limit: 30, mode: "any", group_by: "doc" }),
     });
   } catch (e) {
     if (e.message !== "unauthorized") showError("search failed: " + e.message);
@@ -175,16 +175,7 @@ async function viewSearch(query) {
     return;
   }
   const data = await r.json();
-  const results = data.results || [];
-
-  // Dedupe by doc_id, keep best section per doc
-  const seen = new Set();
-  const docs = [];
-  for (const x of results) {
-    if (seen.has(x.doc_id)) continue;
-    seen.add(x.doc_id);
-    docs.push(x);
-  }
+  const docs = data.results || [];
 
   if (!docs.length) {
     root().innerHTML = `
@@ -198,16 +189,13 @@ async function viewSearch(query) {
 
   const items = docs
     .map((r) => {
-      const path = (r.section_path || []);
-      // Collapse consecutive duplicates in the path
-      const collapsed = [];
-      for (const p of path) if (!collapsed.length || collapsed[collapsed.length - 1] !== p) collapsed.push(p);
-      const title = escapeHtml(collapsed[collapsed.length - 1] || "(untitled)");
-      const crumb = collapsed.length > 1 ? collapsed.slice(0, -1).map(escapeHtml).join(" › ") : "";
+      const title = escapeHtml(r.title || r.section_title || "(untitled)");
+      const section = r.section_title && r.section_title !== r.title ? r.section_title : "";
+      const meta = [fmtDate(r.captured_at), r.author, section].filter(Boolean).map(escapeHtml).join(" · ");
       const snippet = snippetToSafeHtml(r.snippet);
       return `<li>
-        ${crumb ? `<div class="crumb">${crumb}</div>` : ""}
         <a class="title" href="#/doc/${escapeHtml(r.doc_id)}">${title}</a>
+        <div class="meta">${meta}</div>
         <div class="snippet">${snippet}</div>
       </li>`;
     })

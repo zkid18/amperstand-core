@@ -45,12 +45,13 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 
 from amperstand_core.search.models import SearchResult
+from amperstand_core.search.text import searchable_text
 
 logger = logging.getLogger(__name__)
 
@@ -206,13 +207,7 @@ def _apply_scores(
         # Surface the rerank score on the SearchResult so the UI can show
         # "why this came back first" — negative so lower=better matches
         # the rest of the codebase's score convention.
-        SearchResult(
-            doc_id=c.doc_id,
-            section_title=c.section_title,
-            section_path=c.section_path,
-            snippet=c.snippet,
-            score=-scores.get(i, 0.0),
-        )
+        replace(c, score=-scores.get(i, 0.0))
         for i, c in indexed[:limit]
     ]
 
@@ -239,7 +234,9 @@ def section_body_lookup(store: Any) -> BodyLookup:
                 doc_cache[c.doc_id] = {}
                 return ""
             sections = parse_sections(doc.body, doc_title=doc.meta.title)
-            section_map = {tuple(s.path): s.body for s in sections}
+            # Without link targets: a passage is cut to max_chars, which one
+            # tracking link could fill on its own.
+            section_map = {tuple(s.path): searchable_text(s.body).strip() for s in sections}
             doc_cache[c.doc_id] = section_map
         return section_map.get(tuple(c.section_path), "")
 

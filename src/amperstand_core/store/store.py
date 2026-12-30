@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 from amperstand_core.store import frontmatter, hashing, paths
 from amperstand_core.store.errors import Conflict, NotFound, StoreError
@@ -353,7 +353,9 @@ class MarkdownStore:
         cursor: str | None = None,
         limit: int = 100,
         order: str = "updated",
+        ids: Sequence[str] | None = None,
     ) -> ListPage:
+        """One page of docs, newest first. `ids` restricts it to those docs."""
         cursor_ts: datetime | None = None
         cursor_id: str | None = None
         if cursor:
@@ -381,6 +383,7 @@ class MarkdownStore:
             cursor_id=cursor_id,
             limit=limit + 1,
             order=order,
+            ids=ids,
         )
         has_more = len(rows) > limit
         rows = rows[:limit]

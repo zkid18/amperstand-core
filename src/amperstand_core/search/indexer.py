@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from amperstand_core.search.filters import DocInfo
 from amperstand_core.search.index import SearchIndex
 from amperstand_core.search.parser import parse_sections
 from amperstand_core.store.events import ChangeEvent, ChangeKind
@@ -83,4 +84,4 @@ class SearchIndexer:
     def _reindex_doc(self, doc_id: str) -> None:
         doc = self._store.get(doc_id)
         sections = parse_sections(doc.body, doc.meta.title)
-        self._index.upsert_doc_sections(doc_id, sections)
+        self._index.upsert_doc_sections(doc_id, sections, DocInfo.from_doc(doc.meta, doc.body))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from typing import Annotated
 
@@ -14,9 +15,11 @@ from amperstand_core.search import (
     IndexSignatureMismatch,
     RerankError,
     SearchError,
+    SearchFilters,
     SearchIndexer,
     SearchResult,
     VectorIndexer,
+    best_per_doc,
 )
 from amperstand_core.search.rerank import section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
@@ -31,6 +34,7 @@ from amperstand_core.store import (
 from amperstand_core.server.vault_api.auth import require_api_key
 from amperstand_core.server.vault_api.schemas import (
     AssetResponse,
+    AuthorsResponse,
     CreateDocRequest,
     DocMetaResponse,
     DocResponse,
@@ -38,6 +42,7 @@ from amperstand_core.server.vault_api.schemas import (
     ListResponse,
     SearchHit,
     SearchMeta,
+    SearchOptions,
     SearchRequest,
     SearchResponse,
     SemanticSearchRequest,
@@ -161,63 +166,159 @@ def _make_body_lookup(store: MarkdownStore):
     return section_body_lookup(store)
 
 
+# Sections read from each index before results are grouped, fused and cut to a
+# page. The same depth for every page, so page 2 continues page 1. Reading is
+# cheap; snippets and reranking, which aren't, only touch what is returned.
+_POOL = 400
+
+# How far down the ranking a new doc can be and still be moved up by
+# prefer_recent. At 50, the newest doc can at most draw level with the best
+# match, never pass it from the bottom of the list.
+_RECENT_WINDOW = 50
+
+_RRF_K = 60
+
+
 def _rrf_fuse(
     fts_hits: list[SearchResult],
     vec_hits: list[SearchResult],
     *,
-    k: int = 60,
+    k: int = _RRF_K,
     limit: int = 20,
+    by_doc: bool = False,
 ) -> list[SearchResult]:
     """Reciprocal Rank Fusion of two ranked result lists.
 
     Standard RRF: score(item) = Σ 1 / (k + rank_i). k=60 from the original
     Cormack et al. paper. Dedupes by (doc_id, section_path) so the same
-    section appearing in both lists doesn't double-count.
+    section appearing in both lists doesn't double-count. With `by_doc` the
+    lists hold one hit per doc and a doc is credited for both, even when
+    keywords and meaning point at different sections of it.
 
-    The returned hits keep the snippet from the FTS side when available
-    (it has highlighted markers); vec hits have empty snippets.
+    The returned hits keep the FTS side when available: its snippet can
+    highlight the words that matched.
     """
-    by_key: dict[tuple, dict] = {}
+    by_key: dict[object, dict] = {}
 
-    def _key(r: SearchResult) -> tuple:
-        return (r.doc_id, tuple(r.section_path))
+    def _key(r: SearchResult) -> object:
+        return r.doc_id if by_doc else (r.doc_id, tuple(r.section_path))
 
-    for rank, hit in enumerate(fts_hits):
-        k_ = _key(hit)
-        entry = by_key.setdefault(k_, {"hit": hit, "score": 0.0})
-        entry["score"] += 1.0 / (k + rank + 1)
-
-    for rank, hit in enumerate(vec_hits):
-        k_ = _key(hit)
-        entry = by_key.setdefault(k_, {"hit": hit, "score": 0.0})
-        entry["score"] += 1.0 / (k + rank + 1)
+    for hits in (fts_hits, vec_hits):
+        for rank, hit in enumerate(hits):
+            entry = by_key.setdefault(_key(hit), {"hit": hit, "score": 0.0, "matches": 0})
+            entry["score"] += 1.0 / (k + rank + 1)
+            entry["matches"] = max(entry["matches"], hit.matches)
 
     fused = sorted(by_key.values(), key=lambda e: -e["score"])
-    out: list[SearchResult] = []
-    for entry in fused[:limit]:
-        h = entry["hit"]
-        # Use a normalized fusion score (negative so "lower=better" mirrors BM25)
-        out.append(SearchResult(
-            doc_id=h.doc_id,
-            section_title=h.section_title,
-            section_path=h.section_path,
-            snippet=h.snippet,
-            score=-entry["score"],
-        ))
-    return out
+    # A normalized fusion score (negative so "lower=better" mirrors BM25)
+    return [
+        replace(e["hit"], score=-e["score"], matches=e["matches"]) for e in fused[:limit]
+    ]
+
+
+def _favor_recent(hits: list[SearchResult], indexer: SearchIndexer) -> list[SearchResult]:
+    """Fuse the order of the best matches with their order by date."""
+    head = hits[:_RECENT_WINDOW]
+    info = indexer.index.doc_info(h.doc_id for h in head)
+    dates = {h.doc_id: (info[h.doc_id].captured_at or "") if h.doc_id in info else "" for h in head}
+    newest_first = sorted(set(dates.values()), reverse=True)
+    age_rank = {d: i for i, d in enumerate(newest_first)}
+    scored = [
+        1.0 / (_RRF_K + rank + 1)
+        + 1.0 / (_RRF_K + age_rank[dates[h.doc_id]] + 1)
+        for rank, h in enumerate(head)
+    ]
+    # A tie goes to the newer doc.
+    order = sorted(range(len(head)), key=lambda i: (-scored[i], age_rank[dates[head[i].doc_id]]))
+    return [replace(head[i], score=-scored[i]) for i in order] + hits[_RECENT_WINDOW:]
+
+
+def _filters(payload: SearchOptions) -> SearchFilters:
+    try:
+        return SearchFilters.build(
+            since=payload.since, until=payload.until, author=payload.author, type=payload.type
+        )
+    except SearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _vector_hits(
+    vec: VectorIndexer, qvec: list[float], filters: SearchFilters, indexer: SearchIndexer,
+    *, by_doc: bool,
+) -> list[SearchResult]:
+    doc_ids = indexer.index.matching_doc_ids(filters) if filters else None
+    if doc_ids == []:
+        return []
+    hits = vec.index.search(qvec, limit=_POOL, doc_ids=doc_ids)
+    return best_per_doc(hits) if by_doc else hits
+
+
+def _respond(
+    payload: SearchOptions,
+    hits: list[SearchResult],
+    meta: SearchMeta,
+    indexer: SearchIndexer,
+    *,
+    fts_mode: str = "any",
+) -> SearchResponse:
+    """Cut a ranked list to the page asked for and describe each hit."""
+    if payload.prefer_recent:
+        hits = _favor_recent(hits, indexer)
+    end = payload.offset + payload.limit
+    page = indexer.index.add_snippets(payload.q, hits[payload.offset:end], mode=fts_mode)
+    options = payload.model_dump(
+        include={"since", "until", "author", "type", "group_by", "prefer_recent", "offset"},
+        exclude_none=True,
+    )
+    return SearchResponse(
+        results=_to_hits(page, indexer), meta=meta, has_more=len(hits) > end, applied=options
+    )
+
+
+def _keyword_hits(
+    q: str, mode: str, indexer: SearchIndexer, meta: SearchMeta, **kw
+) -> tuple[list[SearchResult], str]:
+    """FTS hits and the mode that found them. `keyword` widens to any-word
+    when nothing has every word; `fts` falls back to `keyword` on a query FTS5
+    can't parse. Both say so in `meta.warnings`."""
+    search_index = indexer.index
+    if mode == "fts":
+        try:
+            return search_index.search(q, mode="fts", **kw), "fts"
+        except SearchError as exc:
+            if not q.strip():
+                raise
+            meta.warnings.append(f"{exc}; searched for the words instead")
+            mode = "keyword"
+    hits = search_index.search(q, mode=mode, **kw)
+    if not hits and mode == "keyword":
+        hits = search_index.search(q, mode="any", **kw)
+        if hits:
+            meta.warnings.append("nothing has every word; showing the closest matches")
+            return hits, "any"
+    return hits, mode
 
 
 @router.get("", response_model=ListResponse)
 def list_docs(
     store: Annotated[MarkdownStore, Depends(_store_dep)],
-    since: datetime | None = Query(default=None),
+    indexer: Annotated[SearchIndexer, Depends(_indexer_dep)],
+    since: datetime | None = Query(default=None, description="Changed at or after this time."),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     order: str = Query(default="updated", pattern="^(updated|captured)$"),
+    captured_since: str | None = Query(default=None, description="Captured on or after this date."),
+    captured_until: str | None = Query(default=None, description="Captured up to and including this date."),
+    author: list[str] | None = Query(default=None, description="Author or sender; repeat for several."),
+    type: list[str] | None = Query(default=None, description="Doc type; repeat for several."),
 ) -> ListResponse:
     try:
-        page = store.list(since=since, cursor=cursor, limit=limit, order=order)
-    except StoreError as exc:
+        filters = SearchFilters.build(
+            since=captured_since, until=captured_until, author=author, type=type
+        )
+        ids = indexer.index.matching_doc_ids(filters) if filters else None
+        page = store.list(since=since, cursor=cursor, limit=limit, order=order, ids=ids)
+    except (StoreError, SearchError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return ListResponse(
         items=[_meta_to_response(m) for m in page.items],
@@ -234,6 +335,22 @@ def create_doc(
     doc = store.create(payload.body, payload.frontmatter)
     response.headers["ETag"] = doc.meta.content_hash
     return _doc_to_response(doc)
+
+
+@router.get("/authors", response_model=AuthorsResponse)
+def list_authors(
+    indexer: Annotated[SearchIndexer, Depends(_indexer_dep)],
+    since: str | None = Query(default=None, description="Count docs captured on or after this date."),
+    until: str | None = Query(default=None, description="Count docs captured up to this date."),
+    type: list[str] | None = Query(default=None, description="Doc type; repeat for several."),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> AuthorsResponse:
+    """Who the vault holds, most docs first — the names the `author` filter takes."""
+    try:
+        filters = SearchFilters.build(since=since, until=until, type=type)
+    except SearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return AuthorsResponse(items=indexer.index.authors(filters, limit=limit))
 
 
 # Upper bound on a single asset upload (bytes). Telegram photos are well
@@ -292,59 +409,41 @@ def search(
     vec: Annotated[VectorIndexer | None, Depends(_vec_indexer_dep)],
 ) -> SearchResponse:
     mode = payload.mode
-    meta: SearchMeta | None = None
+    filters = _filters(payload)
+    by_doc = payload.group_by == "doc"
+    kw = {"limit": _POOL, "filters": filters, "one_per_doc": by_doc, "snippets": False}
+    meta = _vec_meta(vec if mode in ("semantic", "hybrid") else None, mode)
+    fts_mode = "any"
     try:
-        if mode in ("any", "fts", "substring"):
-            results = indexer.index.search(
-                payload.q, limit=payload.limit, mode=mode
-            )
+        if mode in ("any", "keyword", "fts", "substring"):
+            hits, fts_mode = _keyword_hits(payload.q, mode, indexer, meta, **kw)
         elif mode == "semantic":
             v = _require_vec(vec, feature="semantic_search")
             qvec = _embed_query(v, payload.q)
-            results = v.index.search(qvec, limit=payload.limit)
+            hits = _vector_hits(v, qvec, filters, indexer, by_doc=by_doc)
         elif mode == "hybrid":
+            hits = indexer.index.search(payload.q, mode="any", **kw)
             if vec is None:
                 # Legacy endpoint: hybrid degrades to FTS rather than 503-ing,
                 # but says so in meta (fallback="bm25"). The dedicated
                 # /search/hybrid endpoint requires an explicit opt-in.
-                results = indexer.index.search(
-                    payload.q, limit=payload.limit, mode="any"
-                )
                 meta = _vec_meta(
                     None, "hybrid", fallback="bm25",
                     warnings=[f"vector index unavailable: {get_vec_unavailable_reason()}"],
                 )
             else:
-                fts_hits = indexer.index.search(
-                    payload.q, limit=max(payload.limit * 3, 30), mode="any"
-                )
                 qvec = _embed_query(vec, payload.q)
-                vec_hits = vec.index.search(
-                    qvec, limit=max(payload.limit * 3, 30)
-                )
-                results = _rrf_fuse(fts_hits, vec_hits, limit=payload.limit)
+                vec_hits = _vector_hits(vec, qvec, filters, indexer, by_doc=by_doc)
+                hits = _rrf_fuse(hits, vec_hits, limit=_POOL, by_doc=by_doc)
         else:
             raise HTTPException(status_code=400, detail=f"unknown mode: {mode!r}")
+        return _respond(payload, hits, meta, indexer, fts_mode=fts_mode)
     except SearchError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"search failed: {exc}")
-
-    return SearchResponse(
-        results=[
-            SearchHit(
-                doc_id=r.doc_id,
-                section_title=r.section_title,
-                section_path=r.section_path,
-                snippet=r.snippet,
-                score=r.score,
-            )
-            for r in results
-        ],
-        meta=meta or _vec_meta(vec if mode in ("semantic", "hybrid") else None, mode),
-    )
 
 
 def _require_vec(vec: VectorIndexer | None, feature: str = "semantic_search") -> VectorIndexer:
@@ -374,32 +473,40 @@ def _require_vec(vec: VectorIndexer | None, feature: str = "semantic_search") ->
     return vec
 
 
-def _to_hits(results: list) -> list[SearchHit]:
-    return [
-        SearchHit(
+def _to_hits(results: list[SearchResult], indexer: SearchIndexer) -> list[SearchHit]:
+    info = indexer.index.doc_info(r.doc_id for r in results)
+    out = []
+    for r in results:
+        doc = info.get(r.doc_id)
+        out.append(SearchHit(
             doc_id=r.doc_id,
             section_title=r.section_title,
             section_path=r.section_path,
             snippet=r.snippet,
             score=r.score,
-        )
-        for r in results
-    ]
+            matches=r.matches,
+            title=doc.title if doc else None,
+            author=doc.author if doc else None,
+            type=doc.type if doc else None,
+            source=doc.source if doc else None,
+            captured_at=doc.captured_at if doc else None,
+        ))
+    return out
 
 
 @router.post("/search/semantic", response_model=SearchResponse)
 def search_semantic(
     payload: SemanticSearchRequest,
+    indexer: Annotated[SearchIndexer, Depends(_indexer_dep)],
     vec: Annotated[VectorIndexer | None, Depends(_vec_indexer_dep)],
 ) -> SearchResponse:
     """Embed the query, run KNN over section vectors. Pure semantic — no
     keyword fallback. Returns 503 when the vector index isn't available."""
     v = _require_vec(vec)
+    filters = _filters(payload)
     qvec = _embed_query(v, payload.q)
-    return SearchResponse(
-        results=_to_hits(v.index.search(qvec, limit=payload.limit)),
-        meta=_vec_meta(v, "semantic"),
-    )
+    hits = _vector_hits(v, qvec, filters, indexer, by_doc=payload.group_by == "doc")
+    return _respond(payload, hits, _vec_meta(v, "semantic"), indexer)
 
 
 @router.post("/search/hybrid", response_model=SearchResponse)
@@ -421,8 +528,8 @@ def search_hybrid(
     found to deceive callers about which retrieval mode they were
     actually getting.
 
-    When `rerank=True` the candidate pool is widened to ~4× `limit` and
-    fused; the top AMPERSTAND_RERANK_MAX_CANDIDATES (default 30) of it are
+    When `rerank=True` the top AMPERSTAND_RERANK_MAX_CANDIDATES (default 30)
+    of the fused list — docs with `group_by="doc"`, sections otherwise — are
     re-scored by the configured reranker (LLM grader, a cross-encoder
     sidecar, or a vendor rerank API) and re-sorted by relevance. Results
     past that cap keep their fused order, with a warning in `meta`. If rerank
@@ -446,15 +553,14 @@ def search_hybrid(
                 ),
             },
         )
-    # When rerank is on, retrieve deeper so fusion has more to work with
-    # (~4× limit, capped to 60). Retrieval is cheap; the reranker itself
-    # scores only its first `max_candidates` of the fused list.
-    pool_size = (
-        max(payload.limit * 4, 30) if use_rerank else max(payload.limit * 3, 30)
-    )
-    pool_size = min(pool_size, 60)
-
-    fts_hits = indexer.index.search(payload.q, limit=pool_size, mode="any")
+    filters = _filters(payload)
+    by_doc = payload.group_by == "doc"
+    try:
+        fts_hits = indexer.index.search(
+            payload.q, limit=_POOL, mode="any", filters=filters, one_per_doc=by_doc, snippets=False
+        )
+    except SearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     # Vector side — or the explicit BM25 fallback.
     try:
@@ -464,18 +570,16 @@ def search_hybrid(
         if not payload.allow_bm25_fallback or exc.status_code != 503:
             raise
         detail = exc.detail if isinstance(exc.detail, dict) else {"detail": str(exc.detail)}
-        return SearchResponse(
-            results=_to_hits(fts_hits[: payload.limit]),
-            meta=_vec_meta(
-                vec, "hybrid",
-                rerank_requested=use_rerank, rerank_applied=False,
-                rerank_kind=reranker.kind,
-                fallback="bm25",
-                warnings=[f"{detail.get('error')}: {detail.get('detail')}"],
-            ),
+        meta = _vec_meta(
+            vec, "hybrid",
+            rerank_requested=use_rerank, rerank_applied=False,
+            rerank_kind=reranker.kind,
+            fallback="bm25",
+            warnings=[f"{detail.get('error')}: {detail.get('detail')}"],
         )
-    vec_hits = v.index.search(qvec, limit=pool_size)
-    fused = _rrf_fuse(fts_hits, vec_hits, limit=pool_size)
+        return _respond(payload, fts_hits, meta, indexer)
+    vec_hits = _vector_hits(v, qvec, filters, indexer, by_doc=by_doc)
+    fused = _rrf_fuse(fts_hits, vec_hits, limit=_POOL, by_doc=by_doc)
 
     meta = _vec_meta(v, "hybrid", rerank_requested=use_rerank, rerank_kind=reranker.kind)
     if use_rerank:
@@ -484,7 +588,7 @@ def search_hybrid(
                 payload.q,
                 fused,
                 body_lookup=_make_body_lookup(store),
-                limit=payload.limit,
+                limit=len(fused),
             )
         except RerankError as exc:
             raise HTTPException(
@@ -496,25 +600,25 @@ def search_hybrid(
                     "detail": str(exc),
                 },
             )
-        results = outcome.results
+        fused = outcome.results
         meta.rerank_applied = outcome.applied
         if outcome.error:
             meta.warnings.append(f"rerank not applied: {outcome.error}")
-        elif outcome.applied and len(results) > outcome.pool:
+        elif outcome.applied and min(len(fused), payload.offset + payload.limit) > outcome.pool:
             meta.warnings.append(
                 f"rerank scored the top {outcome.pool} candidates; results after "
                 f"position {outcome.pool} keep their fused order"
             )
-    else:
-        results = fused[:payload.limit]
-    return SearchResponse(results=_to_hits(results), meta=meta)
+    return _respond(payload, fused, meta, indexer)
 
 
 @router.get("/{doc_id}/related", response_model=SearchResponse)
 def get_related(
     doc_id: str,
+    indexer: Annotated[SearchIndexer, Depends(_indexer_dep)],
     vec: Annotated[VectorIndexer | None, Depends(_vec_indexer_dep)],
     limit: int = Query(default=20, ge=1, le=100),
+    group_by: str = Query(default="section", pattern="^(section|doc)$"),
 ) -> SearchResponse:
     """Return docs semantically similar to `doc_id` — KNN around the
     centroid of all of doc_id's section vectors. Same doc is excluded
@@ -531,10 +635,13 @@ def get_related(
             detail=f"doc {doc_id} has no vectors in the index "
                    f"(unknown id, or never embedded)",
         )
-    # Pull extra hits so we still have ~limit after dropping the doc itself
-    raw = v.index.search(centroid, limit=limit + 8)
-    filtered = [h for h in raw if h.doc_id != doc_id][:limit]
-    return SearchResponse(results=_to_hits(filtered))
+    # Read deep enough that `limit` other results remain without the doc itself
+    hits = [h for h in v.index.search(centroid, limit=_POOL) if h.doc_id != doc_id]
+    if group_by == "doc":
+        hits = best_per_doc(hits)
+    page = indexer.index.add_snippets("", hits[:limit])
+    return SearchResponse(results=_to_hits(page, indexer), has_more=len(hits) > limit,
+                          applied={"group_by": group_by})
 
 
 @router.get("/{doc_id}", response_model=DocResponse)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -66,12 +66,50 @@ class ListResponse(BaseModel):
     next_cursor: str | None = None
 
 
-class SearchRequest(BaseModel):
+class SearchOptions(BaseModel):
+    """What every search endpoint accepts besides the query itself."""
+
     q: str
     limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=500, description="Results to skip, for the next page.")
+    since: str | None = Field(
+        default=None,
+        description="Only docs captured on or after this date (YYYY-MM-DD) or ISO 8601 date-time. "
+        "A newsletter counts from the day it was sent.",
+    )
+    until: str | None = Field(
+        default=None,
+        description="Only docs captured up to this date, that day included, or this date-time.",
+    )
+    author: str | list[str] | None = Field(
+        default=None,
+        description="Author name, part of one, or sender address. Case and accents don't matter. "
+        "A list matches any of its names.",
+    )
+    type: str | list[str] | None = Field(
+        default=None, description="Doc type, e.g. newsletter, article, video. A list matches any."
+    )
+    group_by: Literal["section", "doc"] = Field(
+        default="section",
+        description="'section': a doc can fill several results. 'doc': one result per doc, its "
+        "best section, with `matches` saying how many of its sections matched.",
+    )
+    prefer_recent: bool = Field(
+        default=False,
+        description="Let newer docs move up among the best matches. Relevance still leads.",
+    )
+
+
+class SearchRequest(SearchOptions):
     # `any`        — OR-joins every word, BM25 ranks. Friendliest UX.
-    # `fts`        — power-user, passes the query verbatim (AND default,
-    #                supports `foo OR bar`, `"phrase"`, `prefix*`).
+    # `keyword`    — what a search box does: every word must match, "phrases",
+    #                -exclude, OR, prefix*. Any punctuation is safe. When no
+    #                section has every word, answers with `any` and says so
+    #                in meta.warnings.
+    # `fts`        — power-user, passes the query verbatim to FTS5 (AND
+    #                default, `foo OR bar`, `"phrase"`, `prefix*`, NEAR). A
+    #                query FTS5 can't parse is answered as `keyword`, with a
+    #                warning.
     # `substring`  — every token treated as a literal phrase (no operators).
     # `semantic`   — embed the query, KNN over section vectors. Catches
     #                conceptual matches keywords miss; needs OPENAI_API_KEY
@@ -79,7 +117,7 @@ class SearchRequest(BaseModel):
     # `hybrid`     — combine FTS BM25 and semantic via reciprocal rank
     #                fusion. Best general-purpose mode when both indexes
     #                are available.
-    mode: str = Field(default="any", pattern=r"^(any|fts|substring|semantic|hybrid)$")
+    mode: str = Field(default="any", pattern=r"^(any|keyword|fts|substring|semantic|hybrid)$")
 
 
 class SearchHit(BaseModel):
@@ -88,6 +126,13 @@ class SearchHit(BaseModel):
     section_path: list[str] = Field(default_factory=list)
     snippet: str
     score: float
+    # The doc the section belongs to, so a hit can be judged without opening it.
+    title: str | None = None
+    author: str | None = None
+    type: str | None = None
+    source: str | None = None
+    captured_at: datetime | None = None
+    matches: int = 1
 
 
 class SearchMeta(BaseModel):
@@ -109,21 +154,30 @@ class SearchMeta(BaseModel):
 class SearchResponse(BaseModel):
     results: list[SearchHit] = Field(default_factory=list)
     meta: SearchMeta | None = None
+    has_more: bool = False
+    # The options that shaped this answer. Older servers ignore fields they
+    # don't know, so a client that sent a filter can check here that it was used.
+    applied: dict[str, Any] = Field(default_factory=dict)
 
 
-class SemanticSearchRequest(BaseModel):
+class AuthorSummary(BaseModel):
+    author: str
+    docs: int
+    last_captured: datetime | None = None
+
+
+class AuthorsResponse(BaseModel):
+    items: list[AuthorSummary]
+
+
+class SemanticSearchRequest(SearchOptions):
     """Dedicated body for POST /vault/search/semantic — same as a SearchRequest
     with mode pinned to semantic (no mode field, fewer ways to misuse)."""
 
-    q: str
-    limit: int = Field(default=20, ge=1, le=100)
 
-
-class HybridSearchRequest(BaseModel):
+class HybridSearchRequest(SearchOptions):
     """Dedicated body for POST /vault/search/hybrid."""
 
-    q: str
-    limit: int = Field(default=20, ge=1, le=100)
     rerank: bool = Field(
         default=False,
         description=(
