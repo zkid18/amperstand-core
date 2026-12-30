@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS feeds (
     created_at   TEXT NOT NULL,
     last_sync_at TEXT,
     last_status  TEXT,
-    last_error   TEXT
+    last_error   TEXT,
+    last_new_at  TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_feeds_enabled
@@ -62,6 +63,8 @@ class FeedRegistry:
         self._write_lock = threading.Lock()
         with self._conn() as conn:
             conn.executescript(_INIT_SQL)
+            if "last_new_at" not in {r["name"] for r in conn.execute("PRAGMA table_info(feeds)")}:
+                conn.execute("ALTER TABLE feeds ADD COLUMN last_new_at TEXT")
             row = conn.execute(
                 "SELECT value FROM meta WHERE key='schema_version'"
             ).fetchone()
@@ -130,12 +133,15 @@ class FeedRegistry:
         *,
         status: str,
         error: str | None = None,
+        new: int = 0,
     ) -> None:
+        """`new`: how many entries this sync added to the vault."""
+        now = _now()
         with self._write_lock, self._conn() as conn:
             conn.execute(
-                "UPDATE feeds SET last_sync_at = ?, last_status = ?, last_error = ? "
-                "WHERE id = ?",
-                (_now(), status, (error or None) and error[:1000], feed_id),
+                "UPDATE feeds SET last_sync_at = ?, last_status = ?, last_error = ?, "
+                "last_new_at = COALESCE(?, last_new_at) WHERE id = ?",
+                (now, status, (error or None) and error[:1000], now if new else None, feed_id),
             )
 
     # ── reads ───────────────────────────────────────────────────────

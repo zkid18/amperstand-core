@@ -54,7 +54,11 @@ curl -X POST http://localhost:8765/feeds/register \
 
 ## GET /feeds
 
-List all subscriptions.
+List all subscriptions, each with how its last sync went:
+
+- `last_status` is `failed` when the feed can't be read (an HTTP error, or no feed at that address), or when its newest entry can't be saved and nothing else was new.
+- `last_error` says why. It is also set on an `ok` sync that left some entries out.
+- `last_new_at` is the last sync that added something to the vault.
 
 ```bash
 curl -H "Authorization: Bearer $KEY" \
