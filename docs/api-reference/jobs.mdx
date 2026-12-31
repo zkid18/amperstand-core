@@ -24,9 +24,12 @@ curl -H "Authorization: Bearer $AMPERSTAND_API_KEY" \
   "completed_at": "2026-06-19T19:02:14Z",
   "doc_id": "01JK8XQ4...",
   "doc_path": "vault/2026/06/why-hardware-development-is-hard.md",
-  "error": null
+  "error": null,
+  "permanent": 0
 }
 ```
+
+`permanent` is `1` on a `failed` job whose error the extractor marked permanent (see [Worker behavior](#worker-behavior)). Those jobs don't count toward the [saving alert](/configuration#alerts).
 
 ### Status values
 

@@ -155,6 +155,19 @@ class MetaIndex:
             "GROUP BY content_type ORDER BY COUNT(*) DESC"
         ).fetchall()
 
+    def capture_days(
+        self, content_type: str, until: datetime | None = None, limit: int = 60
+    ) -> list[str]:
+        """The last days (YYYY-MM-DD) with a doc of this type, oldest first.
+        Docs dated after `until` are left out: a wrong date in the future
+        must not hide that nothing new comes."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT substr(captured_at, 1, 10) AS day FROM docs "
+            "WHERE content_type = ? AND captured_at <= ? ORDER BY day DESC LIMIT ?",
+            (content_type, _iso(until or datetime.now(timezone.utc)), limit),
+        ).fetchall()
+        return [r[0] for r in reversed(rows)]
+
     def list_rows(
         self,
         *,

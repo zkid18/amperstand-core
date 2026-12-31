@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -24,7 +26,7 @@ DEFAULT_DATA_DIR = Path.home() / ".amperstand" / "vault"
 
 # The watcher checks every 30 s, and waits at most 15 minutes after an error.
 STOPPED_AFTER = timedelta(minutes=30)
-QUIET_AFTER = timedelta(days=2)
+DAYS_KEPT = 60
 
 # A mail whose save failed for a reason that may pass (the server timed out,
 # dropped the connection or answered 5xx) waits this long before its next try,
@@ -74,14 +76,17 @@ class MailboxState:
 
     waiting: dict[str, dict] = field(default_factory=dict)
     """UIDs whose save failed for a reason that may pass:
-    {"tries", "next_at", "sent", "error"}. Tried again from `next_at` on, with
-    no limit."""
+    {"tries", "since", "next_at", "sent", "error"}, `since` being the first
+    failure. Tried again from `next_at` on, with no limit."""
 
     last_check_at: str | None = None
     """Last time the mailbox answered."""
 
     last_message_at: str | None = None
     """Send date of the newest mail seen, saved or not."""
+
+    days: list[str] = field(default_factory=list)
+    """The last days that brought mail, to know what is usual here."""
 
     last_saved_at: str | None = None
     last_error: str | None = None
@@ -113,6 +118,9 @@ class MailboxState:
     def saw_mail(self, sent: datetime) -> None:
         sent = min(sent.astimezone(timezone.utc), datetime.now(timezone.utc))
         self.last_message_at = max(self.last_message_at or "", sent.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        day = sent.date().isoformat()
+        if day not in self.days:
+            self.days = sorted([*self.days, day])[-DAYS_KEPT:]
 
     # ── mail that could not be saved ────────────────────────────────
 
@@ -144,10 +152,11 @@ class MailboxState:
     def wait(self, uid: int, error: str, sent: datetime | None, now: datetime) -> datetime:
         """A failure that may pass. Returns when the mail is tried next."""
         key = str(uid)
-        tries = self.waiting.get(key, {}).get("tries", 0) + 1
+        before = self.waiting.get(key, {})
+        tries = before.get("tries", 0) + 1
         pause = min(FIRST_WAIT * 2 ** (tries - 1), MAX_WAIT)
-        self.waiting[key] = {"tries": tries, "next_at": _iso(now + pause),
-                             "sent": _iso(sent), "error": error[:300]}
+        self.waiting[key] = {"tries": tries, "since": before.get("since") or _iso(now),
+                             "next_at": _iso(now + pause), "sent": _iso(sent), "error": error[:300]}
         return now + pause
 
     def done_with(self, uid: int, saved: bool = False) -> None:
@@ -243,27 +252,40 @@ def read_all(directory: Path | None = None) -> list[MailboxState]:
     return out
 
 
+def quiet_after(days: Iterable[str]) -> timedelta:
+    """How long a silence is longer than usual, given the days (YYYY-MM-DD)
+    that brought something: a day more than all but the longest tenth of the
+    gaps between them. Two days for a source that delivers daily, four for one
+    that rests at weekends. Never less than two; three while too little is
+    known."""
+    dates = sorted({date.fromisoformat(d) for d in days})
+    gaps = sorted((b - a).days for a, b in zip(dates, dates[1:]))
+    if len(gaps) < 5:
+        return timedelta(days=3)
+    return timedelta(days=max(2, gaps[math.ceil(len(gaps) * 0.9) - 1] + 1))
+
+
 def health(state: MailboxState, now: datetime | None = None) -> str:
     """One word for how an account is doing:
 
     failing  the last attempt ended in an error
     stopped  nothing has checked it for half an hour
-    quiet    checked and fine, but no mail for two days
+    quiet    checked and fine, but no mail for longer than usual
     ok
     """
     now = now or datetime.now(timezone.utc)
-    checked, errored = _when(state.last_check_at), _when(state.last_error_at)
+    checked, errored = when(state.last_check_at), when(state.last_error_at)
     if errored and (checked is None or errored >= checked):
         return "failing" if now - errored < STOPPED_AFTER else "stopped"
     if checked is None or now - checked > STOPPED_AFTER:
         return "stopped"
-    newest = _when(state.last_message_at)
-    if newest is None or now - newest > QUIET_AFTER:
+    newest = when(state.last_message_at)
+    if newest is None or now - newest > quiet_after(state.days):
         return "quiet"
     return "ok"
 
 
-def _when(value: str | None) -> datetime | None:
+def when(value: str | None) -> datetime | None:
     if not value:
         return None
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)

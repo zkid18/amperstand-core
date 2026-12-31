@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every Amperstand source every 15 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=15min
+Unit=amperstand-check-sources.service
+
+[Install]
+WantedBy=timers.target

@@ -33,6 +33,35 @@ The server reads its configuration from environment variables (typically via `/e
 
 Bumping `AMPERSTAND_CAPTURE_WORKERS` above 2–3 on a small droplet will trip the OOM-killer during a YouTube burst. Leave it at 1 unless you've sized for it.
 
+## Alerts
+
+`amperstand-check-sources.timer` looks at every source every 15 minutes. It sends one message when something stops working and one when it works again. A problem is sent once it shows in two checks in a row, and its end once it has been gone for two checks. After that end, the same source stays quiet for six hours, so one that comes and goes doesn't send a message every hour. Alerts name the mailbox or feed and the error, never a mail's subject, sender or content.
+
+| Source | Alerts when |
+| --- | --- |
+| A mailbox | It can't be read (login, connection), the vault server refuses to save its mail, nothing checks it, or it is quiet for longer than usual there |
+| Mail not saved | A mail was given up in the last day, or a mail has waited more than two hours for the server to save it |
+| A feed | Its last sync failed, or no feed was synced for three hours |
+| Saving links | The last five failed, leaving out links whose job is `permanent` (see [Jobs](/api-reference/jobs)), or the queue hasn't moved for 30 minutes |
+| A document type | No document of it arrived for longer than usual. Only `newsletter` by default |
+| The server or a service | `/health` doesn't answer, or a service is enabled but stopped, failed or restarting over and over |
+
+What is usual is learned from the last 60 days that brought something. Documents dated in the future are left out of it.
+
+| Variable | Default | What |
+| --- | --- | --- |
+| `AMPERSTAND_ALERTS` | see below | `telegram`, `webhook` or `log` |
+| `TELEGRAM_BOT_TOKEN` | none | Bot that sends the alerts. The [Telegram bot](/examples/telegram-bot)'s token works |
+| `AMPERSTAND_ALERT_TELEGRAM_CHATS` | none | Numeric chat ids that receive them, separated by commas. The bot's `/whoami` gives yours |
+| `AMPERSTAND_ALERT_WEBHOOK_URL` | none | Receives `{"text": "..."}` as JSON |
+| `AMPERSTAND_ALERT_TYPES` | `newsletter` | Document types expected to keep coming: `newsletter`, `article` or `video`, separated by commas. Feed entries are saved as `article` or `video` |
+
+With no `AMPERSTAND_ALERTS`, alerts go by Telegram when both `TELEGRAM_BOT_TOKEN` and `AMPERSTAND_ALERT_TELEGRAM_CHATS` are set, else to the webhook if there is one, else to the log (`journalctl -u amperstand-check-sources`). `BOT_ALLOWED_USER_IDS` doesn't receive alerts.
+
+A value of `AMPERSTAND_ALERTS` that can't work (an unknown name, or `telegram` without its two variables) doesn't stop the checks. They run with the channel chosen as above, the error is logged, and the run exits with status 1, so `systemctl status amperstand-check-sources` shows it failed. If that choice is the log, no alert counts as sent: each one goes out once a working channel is set.
+
+The check runs on the server, so it can't tell you that the whole machine is down.
+
 ## YouTube
 
 | Variable | Default | What |
