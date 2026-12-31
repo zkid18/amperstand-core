@@ -148,6 +148,16 @@ def test_fts_query_that_does_not_parse_is_searched_as_words(client: TestClient) 
     assert _search(client, q="forecasts OR zeppelin", mode="fts")["meta"]["warnings"] == []
 
 
+def test_a_query_with_no_words_finds_nothing_rather_than_failing(client: TestClient) -> None:
+    _seed(client)
+    for mode in ("any", "keyword", "substring", "fts", "hybrid"):
+        data = _search(client, q="🚀 !!", mode=mode)
+        assert data["results"] == [], mode
+        assert any("no words to look for" in w for w in data["meta"]["warnings"]), mode
+    r = client.post("/vault/search", headers=HEAD, json={"q": "   "})
+    assert r.status_code == 400
+
+
 def test_pages_continue_without_repeats(client: TestClient) -> None:
     ids = _seed(client)
     first = _search(client, q="forecasts", limit=2, group_by="doc")
@@ -287,3 +297,12 @@ def test_nearest_docs_reads_on_until_it_has_enough_docs(
     assert docs[0].matches == 8
     narrowed = index.nearest_docs([1.0, 0.0], limit=5, doc_ids=["short3", "long2", "short1"])
     assert [h.doc_id for h in narrowed] == ["long2", "short1", "short3"]
+
+
+@needs_vec
+def test_hybrid_answers_a_query_with_no_words_from_vectors(vec_client: TestClient) -> None:
+    _seed(vec_client)
+    for path, body in (("/vault/search/hybrid", {}), ("/vault/search", {"mode": "hybrid"})):
+        data = _search(vec_client, path, q="🚀", **body)
+        assert data["results"], path
+        assert any("only the vector index" in w for w in data["meta"]["warnings"]), path

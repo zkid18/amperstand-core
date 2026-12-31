@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from amperstand_core.search.errors import SearchError
+from amperstand_core.search.errors import NoSearchableWords, SearchError
 from amperstand_core.search.filters import DocInfo, SearchFilters
 from amperstand_core.search.models import Section, SearchResult
 from amperstand_core.search.text import best_passage, query_words, searchable_text
@@ -382,7 +382,7 @@ def _build_match(query: str, mode: str) -> str:
     # word of its own.
     terms = [q for t in re.split(r"[\s\-‐-―]+", query) if (q := _quote(t))]
     if not terms:
-        raise SearchError("query has no usable tokens")
+        raise NoSearchableWords("query has no usable tokens")
     if mode == "any":
         # OR-join every non-stopword token; bm25 ranks. Stopwords are only
         # dropped when something else is left.
@@ -416,7 +416,7 @@ def _keyword_match(query: str) -> str:
             groups[-1].append(term)
         join_next = False
     if not groups[0]:
-        raise SearchError("query has no words to look for")
+        raise NoSearchableWords("query has no words to look for")
     match = " AND ".join(g[0] if len(g) == 1 else f"({' OR '.join(g)})" for g in groups)
     return f"({match}) NOT ({' OR '.join(excluded)})" if excluded else match
 

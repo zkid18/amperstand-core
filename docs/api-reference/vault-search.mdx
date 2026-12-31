@@ -53,7 +53,7 @@ A newsletter counts as captured on the day it was sent, a feed item on the day i
 }
 ```
 
-Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer: servers older than this ignore fields they don't know, so check it before trusting a filter. `meta.warnings` says when a query was answered in another way than asked.
+Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer: servers older than this ignore fields they don't know, so check it before trusting a filter. `meta.warnings` says when a query was answered in another way than asked. A query with no word to look for, such as only emoji, finds nothing by keyword; `hybrid` answers it from vectors alone.
 
 ## POST /vault/search
 

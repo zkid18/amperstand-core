@@ -13,6 +13,7 @@ from amperstand_core.embeddings import EmbeddingError
 from amperstand_core.search import (
     BaseReranker,
     IndexSignatureMismatch,
+    NoSearchableWords,
     RerankError,
     SearchError,
     SearchFilters,
@@ -279,12 +280,36 @@ def _respond(
     )
 
 
+_NO_WORDS = "the query has no words to look for by keyword"
+
+
+def _fts_side(indexer: SearchIndexer, q: str, warnings: list[str], **kw) -> list[SearchResult]:
+    """The keyword half of a hybrid search: empty, with a warning, when the
+    query has no word to look for, so the vectors still answer it."""
+    try:
+        return indexer.index.search(q, mode="any", **kw)
+    except NoSearchableWords:
+        warnings.append(f"{_NO_WORDS}; only the vector index can match it")
+        return []
+
+
 def _keyword_hits(
     q: str, mode: str, indexer: SearchIndexer, meta: SearchMeta, **kw
 ) -> tuple[list[SearchResult], str]:
     """FTS hits and the mode that found them. `keyword` widens to any-word
     when nothing has every word; `fts` falls back to `keyword` on a query FTS5
-    can't parse. Both say so in `meta.warnings`."""
+    can't parse; a query with no word to look for finds nothing. Each says so
+    in `meta.warnings`."""
+    try:
+        return _keyword_hits_or_raise(q, mode, indexer, meta, **kw)
+    except NoSearchableWords:
+        meta.warnings.append(_NO_WORDS)
+        return [], mode
+
+
+def _keyword_hits_or_raise(
+    q: str, mode: str, indexer: SearchIndexer, meta: SearchMeta, **kw
+) -> tuple[list[SearchResult], str]:
     search_index = indexer.index
     if mode == "fts":
         try:
@@ -426,7 +451,6 @@ def search(
             qvec = _embed_query(v, payload.q)
             hits = _vector_hits(v, qvec, filters, indexer, by_doc=by_doc)
         elif mode == "hybrid":
-            hits = indexer.index.search(payload.q, mode="any", **kw)
             if vec is None:
                 # Legacy endpoint: hybrid degrades to FTS rather than 503-ing,
                 # but says so in meta (fallback="bm25"). The dedicated
@@ -435,7 +459,8 @@ def search(
                     None, "hybrid", fallback="bm25",
                     warnings=[f"vector index unavailable: {get_vec_unavailable_reason()}"],
                 )
-            else:
+            hits = _fts_side(indexer, payload.q, meta.warnings, **kw)
+            if vec is not None:
                 qvec = _embed_query(vec, payload.q)
                 vec_hits = _vector_hits(vec, qvec, filters, indexer, by_doc=by_doc)
                 hits = _rrf_fuse(hits, vec_hits, limit=_POOL, by_doc=by_doc)
@@ -559,9 +584,11 @@ def search_hybrid(
         )
     filters = _filters(payload)
     by_doc = payload.group_by == "doc"
+    warnings: list[str] = []
     try:
-        fts_hits = indexer.index.search(
-            payload.q, limit=_POOL, mode="any", filters=filters, one_per_doc=by_doc, snippets=False
+        fts_hits = _fts_side(
+            indexer, payload.q, warnings,
+            limit=_POOL, filters=filters, one_per_doc=by_doc, snippets=False,
         )
     except SearchError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -579,13 +606,14 @@ def search_hybrid(
             rerank_requested=use_rerank, rerank_applied=False,
             rerank_kind=reranker.kind,
             fallback="bm25",
-            warnings=[f"{detail.get('error')}: {detail.get('detail')}"],
+            warnings=[f"{detail.get('error')}: {detail.get('detail')}", *warnings],
         )
         return _respond(payload, fts_hits, meta, indexer)
     vec_hits = _vector_hits(v, qvec, filters, indexer, by_doc=by_doc)
     fused = _rrf_fuse(fts_hits, vec_hits, limit=_POOL, by_doc=by_doc)
 
     meta = _vec_meta(v, "hybrid", rerank_requested=use_rerank, rerank_kind=reranker.kind)
+    meta.warnings.extend(warnings)
     if use_rerank:
         try:
             outcome = reranker.rerank(
