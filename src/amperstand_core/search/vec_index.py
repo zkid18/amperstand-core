@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import struct
+from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
@@ -34,6 +35,11 @@ from amperstand_core.search.text import searchable_text
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2  # bumped from 1: dim 1536 → 512 (Matryoshka)
+
+# sqlite-vec's ceiling on k.
+_KNN_MAX = 4096
+# Rounds `nearest_docs` reads at most; each finds at least one new doc.
+_MAX_KNN_ROUNDS = 16
 
 META_PROVIDER = "embed_provider"
 META_MODEL = "embed_model"
@@ -388,6 +394,49 @@ class VectorIndex:
         the restriction applies before the KNN cut, not to its result."""
         if not 1 <= limit <= 1000:
             raise SearchError("limit out of range (1..1000)")
+        return self._knn(query_embedding, limit, doc_ids)
+
+    def nearest_docs(
+        self,
+        query_embedding: list[float],
+        *,
+        limit: int = 20,
+        doc_ids: Sequence[str] | None = None,
+    ) -> list[SearchResult]:
+        """The `limit` nearest docs, each as its nearest section, with
+        `matches` counting its sections among those read.
+
+        A KNN cut counts sections, so a few long docs can fill it. Every doc
+        in one cut is ranked exactly (anything outside it is farther), so
+        while fewer than `limit` docs are found, read again among the docs
+        not seen yet.
+        """
+        if limit < 1:
+            raise SearchError("limit must be at least 1")
+        remaining = None if doc_ids is None else list(dict.fromkeys(doc_ids))
+        found: dict[str, SearchResult] = {}
+        counts: dict[str, int] = {}
+        for _ in range(_MAX_KNN_ROUNDS):
+            if remaining is not None and not remaining:
+                break
+            batch = self._knn(query_embedding, _KNN_MAX, remaining)
+            for hit in batch:
+                counts[hit.doc_id] = counts.get(hit.doc_id, 0) + 1
+                found.setdefault(hit.doc_id, hit)
+            if len(found) >= limit or len(batch) < _KNN_MAX:
+                break
+            if remaining is None:
+                remaining = [r[0] for r in self._conn.execute(
+                    "SELECT DISTINCT doc_id FROM vec_section_meta")]
+            remaining = [d for d in remaining if d not in found]
+        else:
+            logger.warning("nearest_docs stopped after %d rounds with %d of %d docs",
+                           _MAX_KNN_ROUNDS, len(found), limit)
+        return [replace(h, matches=counts[h.doc_id]) for h in list(found.values())[:limit]]
+
+    def _knn(
+        self, query_embedding: list[float], k: int, doc_ids: Sequence[str] | None
+    ) -> list[SearchResult]:
         stored_dim = self.mismatch.stored.dim if self.mismatch else self.dim
         if len(query_embedding) != stored_dim:
             raise SearchError(
@@ -406,7 +455,7 @@ class VectorIndex:
             " JOIN vec_section_meta m ON m.rowid = v.rowid "
             f" WHERE v.embedding MATCH ? AND k = ?{condition}"
             " ORDER BY v.distance",
-            (_vector_to_blob(query_embedding), limit, *params),
+            (_vector_to_blob(query_embedding), k, *params),
         ).fetchall()
         results: list[SearchResult] = []
         for _rowid, doc_id, title, path_json, distance in rows:

@@ -19,7 +19,6 @@ from amperstand_core.search import (
     SearchIndexer,
     SearchResult,
     VectorIndexer,
-    best_per_doc,
 )
 from amperstand_core.search.rerank import section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
@@ -34,6 +33,8 @@ from amperstand_core.store import (
 from amperstand_core.server.vault_api.auth import require_api_key
 from amperstand_core.server.vault_api.schemas import (
     AssetResponse,
+    MAX_LIMIT,
+    MAX_OFFSET,
     AuthorsResponse,
     CreateDocRequest,
     DocMetaResponse,
@@ -166,10 +167,12 @@ def _make_body_lookup(store: MarkdownStore):
     return section_body_lookup(store)
 
 
-# Sections read from each index before results are grouped, fused and cut to a
-# page. The same depth for every page, so page 2 continues page 1. Reading is
-# cheap; snippets and reranking, which aren't, only touch what is returned.
-_POOL = 400
+# Results (sections, or docs with group_by=doc) read from each index before
+# they are fused and cut to a page: deep enough for the last page a request
+# can ask for, plus one to tell whether there is more. The same depth for
+# every page, so page 2 continues page 1. Reading is cheap; snippets and
+# reranking, which aren't, only touch what is returned.
+_POOL = MAX_OFFSET + MAX_LIMIT + 1
 
 # How far down the ranking a new doc can be and still be moved up by
 # prefer_recent. At 50, the newest doc can at most draw level with the best
@@ -249,8 +252,9 @@ def _vector_hits(
     doc_ids = indexer.index.matching_doc_ids(filters) if filters else None
     if doc_ids == []:
         return []
-    hits = vec.index.search(qvec, limit=_POOL, doc_ids=doc_ids)
-    return best_per_doc(hits) if by_doc else hits
+    if by_doc:
+        return vec.index.nearest_docs(qvec, limit=_POOL, doc_ids=doc_ids)
+    return vec.index.search(qvec, limit=_POOL, doc_ids=doc_ids)
 
 
 def _respond(
@@ -635,10 +639,12 @@ def get_related(
             detail=f"doc {doc_id} has no vectors in the index "
                    f"(unknown id, or never embedded)",
         )
-    # Read deep enough that `limit` other results remain without the doc itself
-    hits = [h for h in v.index.search(centroid, limit=_POOL) if h.doc_id != doc_id]
+    # Read one more than asked for besides the doc itself, to tell whether there is more.
     if group_by == "doc":
-        hits = best_per_doc(hits)
+        hits = v.index.nearest_docs(centroid, limit=limit + 2)
+    else:
+        hits = v.index.search(centroid, limit=_POOL)
+    hits = [h for h in hits if h.doc_id != doc_id]
     page = indexer.index.add_snippets("", hits[:limit])
     return SearchResponse(results=_to_hits(page, indexer), has_more=len(hits) > limit,
                           applied={"group_by": group_by})

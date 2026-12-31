@@ -159,8 +159,9 @@ class SearchIndex:
         snippets: bool = True,
     ) -> list[SearchResult]:
         """Best-matching sections, or with `one_per_doc` the best section of
-        each doc. `limit` counts sections read, so with `one_per_doc` ask for
-        a deep pool and cut the page afterwards.
+        each doc. `limit` counts what is returned: sections, or docs with
+        `one_per_doc`, each with `matches` set to its number of matching
+        sections.
 
         `snippets=False` skips the slow part; `add_snippets` fills them in for
         the hits that are actually shown.
@@ -185,16 +186,27 @@ class SearchIndex:
         if filters:
             where, params = filters.where()
             condition = f"AND doc_id IN (SELECT doc_id FROM doc_info WHERE {where}) "
+        matching = (
+            "SELECT rowid AS rid, doc_id, section_path, section_title, "
+            f"       bm25(sections, 0.0, 0.0, 5.0, 1.0, 0.0, {title_weight}, 2.0) AS score "
+            "FROM sections "
+            f"WHERE sections MATCH ? {condition}"
+        )
+        if one_per_doc:
+            # Group before the LIMIT, so `limit` docs come back however many
+            # sections each one has. bm25() only works in the FTS query
+            # itself, hence the materialized CTE.
+            sql = (
+                f"WITH hits AS MATERIALIZED ({matching}) "
+                "SELECT rid, doc_id, section_path, section_title, score, n FROM ("
+                "  SELECT *, row_number() OVER (PARTITION BY doc_id ORDER BY score, rid) AS rn,"
+                "         count(*) OVER (PARTITION BY doc_id) AS n FROM hits"
+                ") WHERE rn = 1 ORDER BY score, rid LIMIT ?"
+            )
+        else:
+            sql = f"{matching}ORDER BY score, rid LIMIT ?"
         try:
-            rows = self._conn.execute(
-                "SELECT rowid, doc_id, section_path, section_title, "
-                f"       bm25(sections, 0.0, 0.0, 5.0, 1.0, 0.0, {title_weight}, 2.0) AS score "
-                "FROM sections "
-                f"WHERE sections MATCH ? {condition}"
-                "ORDER BY score "
-                "LIMIT ?",
-                (match_query, *params, limit),
-            ).fetchall()
+            rows = self._conn.execute(sql, (match_query, *params, limit)).fetchall()
         except sqlite3.OperationalError as exc:
             raise SearchError(f"invalid query: {exc}") from exc
 
@@ -205,12 +217,11 @@ class SearchIndex:
                 section_path=_load_path(path_json),
                 snippet="",
                 score=float(score),
+                matches=n[0] if n else 1,
                 rowid=rowid,
             )
-            for rowid, doc_id, path_json, title, score in rows
+            for rowid, doc_id, path_json, title, score, *n in rows
         ]
-        if one_per_doc:
-            results = best_per_doc(results)
         return self.add_snippets(query, results, mode=mode) if snippets else results
 
     def add_snippets(

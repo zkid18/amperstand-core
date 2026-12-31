@@ -66,12 +66,19 @@ class ListResponse(BaseModel):
     next_cursor: str | None = None
 
 
+# The deepest result a search can page to is MAX_OFFSET + MAX_LIMIT.
+MAX_LIMIT = 100
+MAX_OFFSET = 500
+
+
 class SearchOptions(BaseModel):
     """What every search endpoint accepts besides the query itself."""
 
     q: str
-    limit: int = Field(default=20, ge=1, le=100)
-    offset: int = Field(default=0, ge=0, le=500, description="Results to skip, for the next page.")
+    limit: int = Field(default=20, ge=1, le=MAX_LIMIT)
+    offset: int = Field(
+        default=0, ge=0, le=MAX_OFFSET, description="Results to skip, for the next page."
+    )
     since: str | None = Field(
         default=None,
         description="Only docs captured on or after this date (YYYY-MM-DD) or ISO 8601 date-time. "

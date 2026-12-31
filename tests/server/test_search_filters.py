@@ -146,6 +146,36 @@ def test_pages_continue_without_repeats(client: TestClient) -> None:
     assert [first["has_more"], second["has_more"], third["has_more"]] == [True, True, False]
 
 
+def _long_docs(client: TestClient, docs: int, sections: int) -> set[str]:
+    def body(i: int) -> str:
+        return "\n\n".join(f"## Part {j}\n\nharbor crane log {i} {j}" for j in range(sections))
+
+    return {_add(client, f"Log {i}", "Ada", "", "2026-12-01T00:00:00Z", body(i)) for i in range(docs)}
+
+
+def test_one_result_per_doc_pages_through_docs_with_many_sections(client: TestClient) -> None:
+    """1,200 matching sections in 60 docs: every doc is reachable, one page
+    at a time, and has_more stays true until the last page."""
+    ids = _long_docs(client, 60, 20)
+    seen: list[str] = []
+    offset = 0
+    while True:
+        data = _search(client, q="harbor crane", group_by="doc", limit=25, offset=offset)
+        seen += _ids(data)
+        if not data["has_more"]:
+            break
+        offset += 25
+    assert sorted(seen) == sorted(ids)
+    assert {h["matches"] for h in data["results"]} == {20}
+
+
+def test_section_pages_reach_the_deepest_offset(client: TestClient) -> None:
+    _long_docs(client, 31, 20)  # 620 matching sections
+    deepest = _search(client, q="harbor crane", limit=100, offset=500)
+    assert len(deepest["results"]) == 100
+    assert deepest["has_more"] is True
+
+
 def test_prefer_recent_lifts_new_docs_among_equal_matches(client: TestClient) -> None:
     old = _add(client, "Report", "A", "", "2020-01-01T00:00:00Z", "quarterly crane report\n")
     new = _add(client, "Report", "A", "", "2026-01-01T00:00:00Z", "quarterly crane report, again\n")
@@ -223,3 +253,26 @@ def test_related_can_return_one_result_per_doc(vec_client: TestClient) -> None:
     got = _ids(r.json())
     assert sorted(got) == sorted(set(ids.values()) - {ids["bo"]})
     assert all(h["title"] and h["snippet"] for h in r.json()["results"])
+
+
+@needs_vec
+def test_nearest_docs_reads_on_until_it_has_enough_docs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two long docs fill every KNN cut; the short ones behind them still come back."""
+    from amperstand_core.search import Section, VectorIndex, vec_index
+
+    monkeypatch.setattr(vec_index, "_KNN_MAX", 8)
+    index = VectorIndex(tmp_path / "vec.db", dim=2)
+    for doc_id, offset in (("long1", 0.0), ("long2", 0.02)):
+        sections = [Section(title=f"s{j}", level=2, path=[doc_id, f"s{j}"], body="x") for j in range(10)]
+        index.upsert_doc_sections(doc_id, sections, [[1.0, offset + 0.001 * j] for j in range(10)])
+    for i in range(5):
+        index.upsert_doc_sections(
+            f"short{i}", [Section(title="s", level=2, path=[f"short{i}"], body="x")], [[1.0, 0.5 + i]]
+        )
+    docs = index.nearest_docs([1.0, 0.0], limit=7)
+    assert [h.doc_id for h in docs] == ["long1", "long2", *(f"short{i}" for i in range(5))]
+    assert docs[0].matches == 8
+    narrowed = index.nearest_docs([1.0, 0.0], limit=5, doc_ids=["short3", "long2", "short1"])
+    assert [h.doc_id for h in narrowed] == ["long2", "short1", "short3"]
