@@ -22,6 +22,7 @@ import urllib.parse
 import httpx
 
 from amperstand_core.models import CapturedContent, ContentType
+from amperstand_core.proxy import get_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +31,14 @@ OEMBED_URL = "https://www.youtube.com/oembed"
 TRANSCRIPT_LANGS = ["en", "ru", "es", "pt", "fr", "de"]
 
 # When set, all YouTube traffic (oembed + transcript fetches) is routed
-# through this proxy. Required when running on a cloud-provider IP that
-# YouTube blocks. Format: http://user:pass@host:port (also supports
+# through this proxy instead of the shared one (AMPERSTAND_HTTP_PROXY, see
+# proxy.py). One of the two is required when running on a cloud-provider IP
+# that YouTube blocks. Format: http://user:pass@host:port (also supports
 # socks5:// when httpx[socks] is installed).
+#
+# The audio fallback downloads whole audio tracks, tens of MB per video. It
+# uses this proxy only: a residential proxy set for articles and transcripts
+# bills by the GB, and shouldn't carry that traffic unless it's asked to.
 PROXY_ENV = "AMPERSTAND_YOUTUBE_PROXY"
 
 
@@ -55,7 +61,12 @@ class YouTubeTranscriptUnavailable(ValueError):
 
 def _proxy_url() -> str | None:
     raw = os.environ.get(PROXY_ENV, "").strip()
-    return raw or None
+    return raw or get_proxy()
+
+
+def _audio_proxy_url() -> str | None:
+    """The proxy for audio downloads: AMPERSTAND_YOUTUBE_PROXY or none."""
+    return os.environ.get(PROXY_ENV, "").strip() or None
 
 
 def extract_youtube(url: str) -> CapturedContent:
@@ -86,7 +97,7 @@ def extract_youtube(url: str) -> CapturedContent:
 
         if youtube_audio_fallback_enabled():
             try:
-                fallback = transcribe_youtube(url, proxy=_proxy_url())
+                fallback = transcribe_youtube(url, proxy=_audio_proxy_url())
                 transcript = fallback.text
                 transcript_lang = "audio"
                 logger.info(
@@ -116,7 +127,7 @@ def extract_youtube(url: str) -> CapturedContent:
                 reason = (
                     "YouTube blocked this server's IP and no proxy is "
                     "configured in this process's environment. "
-                    f"Set {PROXY_ENV} to a residential proxy URL. If you are "
+                    "Set AMPERSTAND_HTTP_PROXY to a residential proxy URL. If you are "
                     "running this via `sudo -u amperstand`, sudo strips the "
                     "environment by default — use `sudo -E -u amperstand` or "
                     "source `/etc/amperstand/env` before invoking."

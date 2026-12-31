@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +46,22 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Entry pages no fetch route could read: a bot check, a missing page, or a
+-- page the headless browser was started for without result. A sync leaves
+-- them alone until next_attempt_at, so a blocked post doesn't start Chromium
+-- at every run of the sync timer.
+CREATE TABLE IF NOT EXISTS entry_failures (
+    url             TEXT PRIMARY KEY,
+    failures        INTEGER NOT NULL,
+    last_error      TEXT,
+    next_attempt_at TEXT NOT NULL
+);
 """
+
+# Backoff for entry_failures: 2 h after the first failure, doubling to a week.
+_ENTRY_BACKOFF_BASE_S = 2 * 3600
+_ENTRY_BACKOFF_CAP_S = 7 * 24 * 3600
 
 
 def _now() -> str:
@@ -172,6 +187,45 @@ class FeedRegistry:
                     "SELECT * FROM feeds ORDER BY created_at ASC"
                 ).fetchall()
             return [_row_to_dict(r) for r in rows]
+
+    # ── entry pages that keep failing ───────────────────────────────
+
+    def entry_retry_at(self, url: str) -> str | None:
+        """When a failed entry page may be fetched again, or None if it may
+        be fetched now."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT next_attempt_at FROM entry_failures WHERE url = ?", (url,),
+            ).fetchone()
+        if row is None or row["next_attempt_at"] <= _now():
+            return None
+        return row["next_attempt_at"]
+
+    def record_entry_failure(self, url: str, error: str) -> str:
+        """Count one more failure for an entry page. Returns when it may be
+        fetched again."""
+        with self._write_lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT failures FROM entry_failures WHERE url = ?", (url,),
+            ).fetchone()
+            failures = (int(row["failures"]) if row else 0) + 1
+            delay = min(_ENTRY_BACKOFF_BASE_S * 2 ** (failures - 1), _ENTRY_BACKOFF_CAP_S)
+            next_at = (
+                datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=delay)
+            ).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "INSERT INTO entry_failures(url, failures, last_error, next_attempt_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(url) DO UPDATE SET failures = excluded.failures,"
+                " last_error = excluded.last_error,"
+                " next_attempt_at = excluded.next_attempt_at",
+                (url, failures, error[:1000], next_at),
+            )
+        return next_at
+
+    def clear_entry_failure(self, url: str) -> None:
+        with self._write_lock, self._conn() as conn:
+            conn.execute("DELETE FROM entry_failures WHERE url = ?", (url,))
 
 
 def _row_to_dict(row: Any) -> dict:

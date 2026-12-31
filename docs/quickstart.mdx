@@ -28,7 +28,7 @@ Most of Amperstand's features need third-party APIs you bring yourself. Be hones
 
 ### Residential proxy — required for YouTube & X reliably
 
-DigitalOcean and most cloud hosts are rate-limited or blocked by YouTube's transcript API, Twitter/X, and Cloudflare-walled sites. From a home IP this is often fine; from a droplet, expect intermittent capture failures unless you route outbound through a residential proxy. ~$25–50/mo for Webshare/Bright Data/IPRoyal, or run your own. Set `AMPERSTAND_PROXY_URL` in the env file. Skip and tolerate the failure rate if you don't capture much YouTube/X.
+DigitalOcean and most cloud hosts are rate-limited or blocked by YouTube's transcript API, Twitter/X, and Cloudflare-walled sites. From a home IP this is often fine; from a droplet, expect intermittent capture failures unless you route outbound through a residential proxy. ~$25–50/mo for Webshare/Bright Data/IPRoyal, or run your own. Set `AMPERSTAND_HTTP_PROXY` in the env file. Skip and tolerate the failure rate if you don't capture much YouTube/X.
 
 ## Step 0: Get an Ubuntu host (if you don't have one)
 
@@ -116,7 +116,7 @@ Add the keys you need:
 OPENAI_API_KEY=sk-...
 
 # For YouTube + X capture reliability
-AMPERSTAND_PROXY_URL=http://user:pass@residential-proxy-host:port
+AMPERSTAND_HTTP_PROXY=http://user:pass@residential-proxy-host:port
 
 # Opt-in to Whisper transcription for videos without captions
 AMPERSTAND_YOUTUBE_AUDIO_FALLBACK=1

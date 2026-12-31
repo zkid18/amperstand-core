@@ -68,8 +68,14 @@ If `persist: false`, `id` / `path` / `body_hash` are `null`.
 
 ### Errors
 
-- **422** — URL unreachable, content empty, extractor crashed. The capture is queued for retry and `detail` names the job; see [Jobs](/api-reference/jobs).
+- **422** — URL unreachable, content empty, extractor crashed. The capture is queued for retry and `detail` names the job; see [Jobs](/api-reference/jobs). A "page not found" page is not queued.
 - **500** — extracted OK but couldn't write to the vault (rare; usually a permissions issue)
+
+An article is fetched by up to three routes: `direct`, then `proxy` (when one is [configured](/configuration#outbound-proxy-optional)), then `headless browser`. `POST /capture` tries the first two within the time budget set by [`AMPERSTAND_CAPTURE_SYNC_BUDGET_S`](/configuration#tuning) and never starts the browser. When that doesn't yield the article, `detail` ends with `Left for the retry queue:` and the routes not tried, and the queue runs every route at once. The doc appears in the vault if one of them succeeds.
+
+`detail` lists each route tried with what it got, for example `Tried: direct (HTTP 403), proxy (bot check)`.
+
+When a site answers with a bot check instead of the article, nothing is saved. `detail` starts with `Anti-bot wall served for`, then names the sign that gave it away. A retry uses the same routes, so it often ends the same way. To save the page anyway, open it in your browser and use the [browser extension](/examples/browser-extension): it sends the page as you see it.
 
 ## POST /capture/async
 

@@ -235,12 +235,14 @@ class JobStore:
             )
 
     def fail_or_requeue(
-        self, job_id: str, error: str, *, max_attempts: int
+        self, job_id: str, error: str, *, max_attempts: int, min_delay_s: int = 0
     ) -> tuple[str, str | None]:
         """Record a failed attempt and decide what happens next.
 
         Requeues the job behind an exponential backoff while it still has
         attempts left; marks it terminally failed once the budget is spent.
+        `min_delay_s` holds it back at least that long, for failures that a
+        minute's wait can't change.
         Returns (new_status, next_attempt_at) so the caller can log which
         happened.
         """
@@ -253,7 +255,7 @@ class JobStore:
             # survive anything a single job does.
             attempts = int(row["attempts"]) if row else max_attempts
             if attempts < max_attempts:
-                next_at = _later(backoff_seconds(attempts))
+                next_at = _later(max(backoff_seconds(attempts), min_delay_s))
                 conn.execute(
                     "UPDATE jobs SET status = ?, started_at = NULL,"
                     " completed_at = NULL, error = ?, next_attempt_at = ?"

@@ -128,6 +128,22 @@ def _job_timeout_s() -> float:
         return 90.0
 
 
+def _sync_budget_s() -> float:
+    """Seconds POST /capture spends fetching an article before it hands the
+    remaining routes to the queue. The bot's HTTP client gives up after 30 s,
+    and the reply has to reach it with extraction and the vault write done,
+    so the default leaves room for those. The headless browser never runs in
+    a request: it needs more time than this and a few hundred MB per page,
+    and request threads run side by side while the queue runs one at a time.
+    """
+    raw = os.environ.get("AMPERSTAND_CAPTURE_SYNC_BUDGET_S", "").strip()
+    try:
+        v = float(raw) if raw else 20.0
+        return max(5.0, min(v, 300.0))
+    except ValueError:
+        return 20.0
+
+
 def _max_attempts() -> int:
     """How many times a capture may be tried before the queue gives up on it.
 
@@ -145,7 +161,8 @@ def _max_attempts() -> int:
 
 
 async def _record_attempt_failure(
-    store: JobStore, job_id: str, worker_id: int, error: str, *, retryable: bool = True,
+    store: JobStore, job_id: str, worker_id: int, error: str, *,
+    retryable: bool = True, min_delay_s: int = 0,
 ) -> None:
     """Book a failed attempt against a job and log which way it went.
 
@@ -162,7 +179,8 @@ async def _record_attempt_failure(
         )
         return
     status, next_at = await asyncio.to_thread(
-        store.fail_or_requeue, job_id, error, max_attempts=_max_attempts(),
+        store.fail_or_requeue, job_id, error,
+        max_attempts=_max_attempts(), min_delay_s=min_delay_s,
     )
     if status == STATUS_QUEUED:
         log.warning(
@@ -237,6 +255,7 @@ async def _capture_worker(stop: asyncio.Event, *, worker_id: int = 0) -> None:
             await _record_attempt_failure(
                 store, job_id, worker_id, f"{type(e).__name__}: {e}",
                 retryable=getattr(e, "retryable", True),
+                min_delay_s=getattr(e, "retry_delay_s", 0),
             )
     log.info("capture-worker[%d]: stopped", worker_id)
 
@@ -268,6 +287,14 @@ def _enroll_failed_capture(
         # number of retries changes that, so record it and stop.
         log.warning("capture failed for %s: %s (not retryable, not queued)", url, detail)
         return None
+    # A capture that left routes untried to answer in time is queued to run
+    # them at once; its partial attempt doesn't count against the budget.
+    deferred = bool(getattr(error, "untried", ()))
+    if deferred:
+        attempts, delay_s = 0, 0.0
+    else:
+        attempts = 1
+        delay_s = max(backoff_seconds(1), getattr(error, "retry_delay_s", 0) or 0)
     try:
         store = _job_store()
         existing = store.find_active_by_url(url)
@@ -286,8 +313,8 @@ def _enroll_failed_capture(
             html=html,
             fallback_title=fallback_title,
             error=detail,
-            attempts=1,
-            delay_s=backoff_seconds(1),
+            attempts=attempts,
+            delay_s=delay_s,
         )
     except Exception:  # noqa: BLE001
         # The queue is a safety net, not the contract. If SQLite is unhappy we
@@ -464,7 +491,10 @@ def create_app(*, docs_visible: bool | None = None) -> FastAPI:
     def _root_redirect() -> RedirectResponse:
         return RedirectResponse(url="/ui/")
 
-    def _dispatch(url: str, *, html: str | None, fallback_title: str | None):
+    def _dispatch(
+        url: str, *, html: str | None, fallback_title: str | None,
+        budget_s: float | None = None,
+    ):
         """Pick the right extractor for a URL.
 
         YouTube and LinkedIn have URL-only extractors that fetch their own
@@ -477,6 +507,9 @@ def create_app(*, docs_visible: bool | None = None) -> FastAPI:
         supplied HTML (the clipper), fall back to article-from-HTML
         extraction. The watch page's rendered DOM usually contains the
         description, comments, etc. — beats saving a "no transcript" stub.
+
+        `budget_s` limits how long an article fetch may take; see
+        `extract_article`. YouTube and LinkedIn ignore it.
         """
         if is_youtube_url(url):
             try:
@@ -492,6 +525,8 @@ def create_app(*, docs_visible: bool | None = None) -> FastAPI:
             return extract_linkedin(url)
         if html:
             return extract_article_from_html(url, html, fallback_title=fallback_title)
+        if budget_s is not None:
+            return extract_article(url, budget_s=budget_s)
         return extract_article(url)
 
     def _run_queued_job(job: dict) -> tuple[str | None, str | None, str | None]:
@@ -545,7 +580,9 @@ def create_app(*, docs_visible: bool | None = None) -> FastAPI:
         By default the doc is also persisted to the vault (idempotent on
         the source URL). Pass `persist=false` to extract without saving."""
         try:
-            content = _dispatch(req.url, html=None, fallback_title=None)
+            content = _dispatch(
+                req.url, html=None, fallback_title=None, budget_s=_sync_budget_s(),
+            )
         except Exception as e:
             job_id = _enroll_failed_capture(
                 req.url, e, persist=req.persist, frontmatter=req.frontmatter,

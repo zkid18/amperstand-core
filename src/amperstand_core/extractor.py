@@ -5,6 +5,8 @@ from __future__ import annotations
 import html as html_lib
 import logging
 import re
+import time
+from dataclasses import dataclass
 
 import httpx
 import trafilatura
@@ -69,6 +71,83 @@ def is_linkedin_url(url: str) -> bool:
     return any(p.search(url) for p in _LINKEDIN_PATTERNS)
 
 
+# How a page was fetched. Named in the error when no route yields the article.
+_ROUTE_DIRECT = "direct"
+_ROUTE_PROXY = "proxy"
+_ROUTE_BROWSER = "headless browser"
+
+# A readable page shorter than this still goes on to the proxy, in case the
+# direct fetch got a cut-down version.
+_SHORT_TEXT_CHARS = 200
+
+# Under a time budget the proxy is skipped when less than this is left.
+_PROXY_MIN_S = 5.0
+
+
+class CaptureError(ValueError):
+    """No route yielded the article.
+
+    `tried` lists each route with what came of it. `untried` lists the routes
+    this call left out to stay inside its time budget; the job queue runs
+    them. `retryable` is False when the same input can only give the same
+    result.
+    """
+
+    retryable = True
+    retry_delay_s = 0
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tried: tuple[str, ...] | list[str] = (),
+        untried: tuple[str, ...] | list[str] = (),
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.tried = tuple(tried)
+        self.untried = tuple(untried)
+        if retryable is not None:
+            self.retryable = retryable
+
+
+class CaptureWalledError(CaptureError):
+    """The site answered with a bot check or a login page, not the article.
+
+    `retry_delay_s` tells the job queue not to come back within the minute:
+    the next attempt uses the same address and the same routes.
+    """
+
+    retry_delay_s = 1800
+
+    def __init__(self, message: str, *, reason: str, **kwargs) -> None:
+        super().__init__(message, **kwargs)
+        self.reason = reason
+
+
+class PageNotFoundError(CaptureError):
+    """The site answered with its "page not found" page. Asking again gets
+    the same answer, so the queue doesn't."""
+
+    retryable = False
+
+
+class _Budget:
+    """Time left for fetching; unlimited when made with None."""
+
+    def __init__(self, seconds: float | None) -> None:
+        self.limited = seconds is not None
+        self._end = time.monotonic() + (seconds or 0.0)
+
+    def left(self) -> float:
+        if not self.limited:
+            return float("inf")
+        return max(0.0, self._end - time.monotonic())
+
+    def cap(self, seconds: float) -> float:
+        return min(seconds, self.left())
+
+
 def _playwright_proxy_kwargs() -> dict | None:
     """Translate AMPERSTAND_HTTP_PROXY (user:pass@host:port URL) into the
     shape playwright expects for chromium.launch(proxy=...). None if no
@@ -116,65 +195,89 @@ def _fetch_with_playwright(url: str) -> str:
     return html
 
 
-def _fetch_url(url: str) -> str:
-    """Fetch URL HTML with multi-tier fallback.
-
-    Order: trafilatura direct → httpx direct → httpx via proxy (if configured)
-    → playwright. The proxy tier is skipped entirely when no proxy is set —
-    direct fetches don't burn proxy bandwidth.
-    """
-    # Tier 1: trafilatura (fast, lightweight, urllib internally — no proxy)
-    downloaded = trafilatura.fetch_url(url)
-    if downloaded:
-        return downloaded
-    logger.debug("trafilatura failed for %s, trying httpx", url)
-
-    # Tier 2: httpx with browser headers, direct
-    try:
-        resp = httpx.get(url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=30)
-        resp.raise_for_status()
-        if resp.text and len(resp.text.strip()) > 200:
-            return resp.text
-        logger.debug("httpx (direct) returned thin content for %s", url)
-    except httpx.HTTPError as exc:
-        logger.debug("httpx (direct) failed for %s: %s", url, exc)
-
-    # Tier 3: httpx via proxy (residential, escapes datacenter IP blocks)
-    via_proxy = _fetch_via_proxy(url)
-    if via_proxy:
-        return via_proxy
-
-    # Tier 4: headless browser (handles JS-rendered pages)
-    logger.info("Using playwright for %s", url)
-    return _fetch_with_playwright(url)
+_USERINFO_RE = re.compile(r"(\w+://)[^/@\s]+@")
 
 
-def _fetch_via_proxy(url: str) -> str | None:
-    """Fetch via the configured residential proxy. None if no proxy is set
-    or the request fails. Used both as a tier in _fetch_url and as a retry
-    in extract_article when direct fetch returned a block-page that
-    trafilatura.extract couldn't get content out of.
-    """
+def _scrub(text: str) -> str:
+    """Remove proxy credentials from text that may end up in an error."""
     proxy = get_proxy()
-    if not proxy:
-        return None
+    if proxy:
+        text = text.replace(proxy, "<proxy>")
+    return _USERINFO_RE.sub(r"\1***@", text)
+
+
+def _trafilatura_config(seconds_left: float):
+    """trafilatura's config with a download timeout that fits the budget.
+    It retries 5xx answers with a backoff of half the timeout, so the
+    timeout is a quarter of what is left."""
+    from copy import deepcopy
+
+    from trafilatura.settings import DEFAULT_CONFIG
+
+    config = deepcopy(DEFAULT_CONFIG)
+    timeout = max(2, min(30, round(seconds_left / 4)))
+    config.set("DEFAULT", "DOWNLOAD_TIMEOUT", str(timeout))
+    return config
+
+
+def _httpx_fetch(url: str, *, timeout: float, proxy: str | None) -> tuple[str | None, str]:
+    """GET with browser headers. Returns (html, note); note says why there
+    is no html."""
+    kwargs = {"proxy": proxy} if proxy else {}
     try:
         resp = httpx.get(
-            url,
-            headers=_BROWSER_HEADERS,
-            follow_redirects=True,
-            timeout=45,
-            proxy=proxy,
+            url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=timeout, **kwargs,
         )
         resp.raise_for_status()
-        if resp.text and len(resp.text.strip()) > 200:
-            logger.info("Fetched %s via proxy (status=%d, %d bytes)",
-                        url, resp.status_code, len(resp.text))
-            return resp.text
-        logger.debug("httpx (proxy) returned thin content for %s", url)
+    except httpx.HTTPStatusError as exc:
+        return None, f"HTTP {exc.response.status_code}"
+    except httpx.TimeoutException:
+        return None, "timed out"
     except httpx.HTTPError as exc:
-        logger.debug("httpx (proxy) failed for %s: %s", url, exc)
-    return None
+        return None, type(exc).__name__
+    if resp.text and len(resp.text.strip()) > 200:
+        return resp.text, ""
+    return None, "empty page"
+
+
+def _direct_attempt(url: str, budget: _Budget) -> tuple[str | None, str]:
+    """trafilatura (fast, urllib), then httpx with browser headers. Neither
+    uses the proxy."""
+    if budget.limited:
+        downloaded = trafilatura.fetch_url(url, config=_trafilatura_config(budget.left()))
+    else:
+        downloaded = trafilatura.fetch_url(url)
+    if downloaded:
+        return downloaded, ""
+    logger.debug("trafilatura failed for %s, trying httpx", url)
+    if budget.left() < 1:
+        return None, "out of time"
+    return _httpx_fetch(url, timeout=budget.cap(30), proxy=None)
+
+
+def _proxy_attempt(url: str, budget: _Budget) -> tuple[str | None, str]:
+    """httpx through the residential proxy, which escapes datacenter IP
+    blocks."""
+    proxy = get_proxy()
+    if not proxy:
+        return None, "not set"
+    html, note = _httpx_fetch(url, timeout=budget.cap(45), proxy=proxy)
+    if html:
+        logger.info("Fetched %s via proxy (%d bytes)", url, len(html))
+    return html, note
+
+
+def _browser_attempt(url: str) -> tuple[str | None, str]:
+    """Headless Chromium, for pages that are blank without JavaScript. A
+    missing or crashed browser is a note, not an exception, so it doesn't
+    hide what the other routes saw."""
+    try:
+        return _fetch_with_playwright(url), ""
+    except Exception as exc:  # noqa: BLE001
+        message = _scrub(str(exc))
+        logger.warning("headless browser failed for %s: %s", url, message)
+        first_line = (message.strip().splitlines() or [type(exc).__name__])[0]
+        return None, f"failed: {first_line[:120]}"
 
 
 # HTML markers (widgets/scripts) that indicate the page is an anti-bot
@@ -186,6 +289,36 @@ _CHALLENGE_HTML_MARKERS = (
     "g-recaptcha",                      # Google reCAPTCHA widget
     "h-captcha",                        # hCaptcha widget
     "data-sitekey=",                    # generic captcha sitekey attribute
+)
+
+_CF_PLATFORM = "/cdn-cgi/challenge-platform/"
+
+# Cloudflare's bot-detection script, ".../challenge-platform/scripts/jsd/
+# main.js" or ".../challenge-platform/h/<x>/scripts/jsd/...", which Cloudflare
+# adds to ordinary pages of the sites it fronts. The challenge page loads
+# other paths under the same prefix (".../orchestrate/..."). The script alone
+# is no sign of a wall, at any length.
+_CF_JSD_RE = re.compile(r"/cdn-cgi/challenge-platform/(?:h/[^/\s\"']+/)?scripts/jsd/")
+
+# Any other path under the prefix is ignored once a page has yielded this
+# much readable text: a challenge page never does.
+_PASSIVE_MARKER_MIN_CHARS = 1500
+
+# Title patterns of a missing page. Never saved either, but calling it a bot
+# check would send people looking in the wrong place.
+_NOT_FOUND_TITLE_STEMS = (
+    # 404 / not-found pages — many sites serve these with HTTP 200 + a
+    # standard error page body, which the extractor used to silently
+    # save (friction test: Verge "404 Not Found | The Verge" landed in
+    # vault as a real article). Phrases are deliberately specific to
+    # avoid false-positives on legit articles whose title contains "404".
+    "404 not found",
+    "page not found",
+    "this page could not be found",
+    "page can't be found",
+    "page can’t be found",  # smart-quote variant
+    "this page isn't available",
+    "this page isn’t available",
 )
 
 # Title patterns that strongly suggest the page is a wall, not content.
@@ -200,18 +333,6 @@ _CHALLENGE_TITLE_STEMS = (
     "verifying you are",
     "checking your browser",
     "security check",
-    # 404 / not-found pages — many sites serve these with HTTP 200 + a
-    # standard error page body, which the extractor used to silently
-    # save (friction test: Verge "404 Not Found | The Verge" landed in
-    # vault as a real article). Phrases are deliberately specific to
-    # avoid false-positives on legit articles whose title contains "404".
-    "404 not found",
-    "page not found",
-    "this page could not be found",
-    "page can't be found",
-    "page can’t be found",  # smart-quote variant
-    "this page isn't available",
-    "this page isn’t available",
     # LinkedIn login walls — surfaced 2026-06-14 testing public profile URLs.
     # Some profiles extract fine; others (rate-limited / A/B'd) get the login
     # wall served with title "Sign Up | LinkedIn". Body lands around 450 chars,
@@ -282,6 +403,54 @@ def _twitter_account_from_title(title: str | None) -> str | None:
     return m.group(1).lower() if m else None
 
 
+def _html_marker(text: str | None, html: str | None) -> str | None:
+    """The first bot-check marker in the page's HTML that counts, or None."""
+    if not html:
+        return None
+    h = html[:50_000]  # cap scan for huge SPA payloads
+    has_article = len((text or "").strip()) >= _PASSIVE_MARKER_MIN_CHARS
+    for marker in _CHALLENGE_HTML_MARKERS:
+        if marker not in h:
+            continue
+        if marker == _CF_PLATFORM and (
+            has_article or h.count(marker) == len(_CF_JSD_RE.findall(h))
+        ):
+            continue
+        return marker
+    return None
+
+
+def _is_not_found(title: str | None) -> bool:
+    norm_title = (title or "").strip().lower()
+    return any(stem in norm_title for stem in _NOT_FOUND_TITLE_STEMS)
+
+
+def _wall_reason(
+    text: str | None, title: str | None, html: str | None, *, url: str | None = None
+) -> str:
+    """Say which sign made `_looks_like_challenge` reject this page."""
+    norm_title = (title or "").strip().lower()
+    body = " ".join((text or "").split())
+    if url and any(host in url.lower() for host in _OG_META_FALLBACK_HOSTS):
+        for marker in _OG_META_FALLBACK_NOT_FOUND_MARKERS:
+            if marker in norm_title or marker in body.lower():
+                return f'the page says "{marker}"'
+        wanted, shown = _twitter_account_from_url(url), _twitter_account_from_title(title)
+        if wanted and shown and wanted != shown:
+            return f"the page shows a post by @{shown}, not @{wanted}"
+    marker = _html_marker(text, html)
+    if marker:
+        return f"the page contains a bot check ({marker})"
+    for stem in (*_CHALLENGE_TITLE_STEMS, *_NOT_FOUND_TITLE_STEMS):
+        if stem in norm_title:
+            return f'the page title says "{stem}"'
+    length = len((text or "").strip())
+    if norm_title in {"", "untitled"} and length < 400:
+        return f"no title and only {length} characters of text"
+    snippet = body[:80] + ("…" if len(body) > 80 else "")
+    return f'the page reads "{snippet}"'
+
+
 def _looks_like_challenge(
     text: str | None, title: str | None, html: str | None, *, url: str | None = None
 ) -> bool:
@@ -334,15 +503,12 @@ def _looks_like_challenge(
                     return True
                 return False
 
-    if html:
-        h = html[:50_000]  # cap scan for huge SPA payloads
-        for marker in _CHALLENGE_HTML_MARKERS:
-            if marker in h:
-                return True
+    if _html_marker(text, html):
+        return True
 
     norm_title = (title or "").strip().lower()
     if norm_title:
-        for stem in _CHALLENGE_TITLE_STEMS:
+        for stem in (*_CHALLENGE_TITLE_STEMS, *_NOT_FOUND_TITLE_STEMS):
             if stem in norm_title:
                 return True
 
@@ -459,20 +625,26 @@ def extract_article_from_html(
     still applies (the HTML may include a captcha widget if the page is
     a paywall stub).
     """
+    # The queue would replay the same HTML, so none of these is retried.
     if not html or not html.strip():
-        raise ValueError(f"Empty HTML for {url}")
+        raise CaptureError(f"Empty HTML for {url}", retryable=False)
 
     text, title, author = _extract_pieces(html)
     if not text:
-        raise ValueError(f"Failed to extract content from supplied HTML for: {url}")
+        raise CaptureError(
+            f"Failed to extract content from supplied HTML for: {url}", retryable=False,
+        )
 
     if not title:
         title = fallback_title
 
     if _looks_like_challenge(text, title, html, url=url):
-        raise ValueError(
-            f"Supplied HTML for {url} looks like a wall/challenge page; "
-            f"capture aborted."
+        reason = _wall_reason(text, title, html, url=url)
+        raise CaptureWalledError(
+            f"Supplied HTML for {url} looks like a wall/challenge page: "
+            f"{reason}. Capture aborted.",
+            reason=reason,
+            retryable=False,
         )
 
     text = re.sub(r"!\[\]\(\)\s*\|?\s*", "", text)
@@ -488,55 +660,143 @@ def extract_article_from_html(
     )
 
 
-def extract_article(url: str) -> CapturedContent:
-    """Fetch a URL and extract its article content as markdown."""
-    downloaded = _fetch_url(url)
-    if not downloaded:
-        raise ValueError(f"Failed to fetch URL: {url}")
-
-    text, title, author = _extract_pieces(downloaded)
-
-    # Retry through the residential proxy if the direct fetch came back empty,
-    # trivially short, OR looking like a wall/challenge page. The proxy uses
-    # a residential IP and often gets the real content where the datacenter
-    # IP gets fronted by Cloudflare/captcha/etc.
-    needs_retry = (
-        not text
-        or len(text.strip()) < 200
-        or _looks_like_challenge(text, title, downloaded, url=url)
+def _wall_advice() -> str:
+    advice = (
+        "Open the page in your browser and save it with the browser extension, "
+        "which sends the page as you see it"
     )
-    if needs_retry:
-        retry_html = _fetch_via_proxy(url)
-        if retry_html:
-            r_text, r_title, r_author = _extract_pieces(retry_html)
-            retry_is_better = (
-                r_text
-                and not _looks_like_challenge(r_text, r_title, retry_html, url=url)
-                and len(r_text.strip()) > len((text or "").strip())
-            )
-            if retry_is_better:
-                logger.info("extract via proxy improved content for %s", url)
-                downloaded, text, title, author = retry_html, r_text, r_title, r_author
-
-    if not text:
-        raise ValueError(f"Failed to extract content from: {url}")
-
-    if _looks_like_challenge(text, title, downloaded, url=url):
-        raise ValueError(
-            f"Anti-bot wall served for {url} — short body / generic title / "
-            f"captcha-widget HTML. Capture aborted; try again later or via "
-            f"a different network."
+    if not get_proxy():
+        advice += (
+            ". If many sites do this, the server's address may be blocked: "
+            "set AMPERSTAND_HTTP_PROXY"
         )
+    return advice + "."
+
+
+# What a fetched page turned out to be, worst first. Names appear in "Tried:".
+_PAGE_OK = ""
+_PAGE_BLANK = "no text"
+_PAGE_WALL = "bot check"
+_PAGE_NOT_FOUND = "page not found"
+# Between two unusable pages, the one that says more about why is kept.
+_PAGE_RANK = {_PAGE_BLANK: 1, _PAGE_WALL: 2, _PAGE_NOT_FOUND: 3}
+
+
+@dataclass
+class _Page:
+    html: str
+    text: str | None
+    title: str | None
+    author: str | None
+    kind: str
+
+    @classmethod
+    def read(cls, html: str, url: str) -> _Page:
+        text, title, author = _extract_pieces(html)
+        walled = _looks_like_challenge(text, title, html, url=url)
+        if _is_not_found(title) and (walled or not text):
+            kind = _PAGE_NOT_FOUND
+        elif not text and (not walled or (not title and not _html_marker(text, html))):
+            kind = _PAGE_BLANK
+        elif walled:
+            kind = _PAGE_WALL
+        else:
+            kind = _PAGE_OK
+        return cls(html, text, title, author, kind)
+
+    @property
+    def length(self) -> int:
+        return len((self.text or "").strip())
+
+    def better_than(self, other: _Page | None) -> bool:
+        if other is None:
+            return True
+        if self.kind == _PAGE_OK:
+            return other.kind != _PAGE_OK or self.length > other.length
+        return other.kind != _PAGE_OK and _PAGE_RANK[self.kind] > _PAGE_RANK[other.kind]
+
+
+def _capture_failure(
+    url: str, page: _Page | None, tried: list[str], untried: list[str]
+) -> CaptureError:
+    routes = f"Tried: {', '.join(tried)}."
+    if untried:
+        routes += f" Left for the retry queue: {', '.join(untried)}."
+    kwargs = {"tried": tried, "untried": untried}
+    if page is None:
+        return CaptureError(f"Failed to fetch URL: {url}. {routes}", **kwargs)
+    if page.kind == _PAGE_NOT_FOUND:
+        return PageNotFoundError(
+            f'Page not found: {url} answered with "{page.title}". {routes}', **kwargs,
+        )
+    if page.kind == _PAGE_BLANK:
+        return CaptureError(f"Failed to extract content from: {url}. {routes}", **kwargs)
+    reason = _wall_reason(page.text, page.title, page.html, url=url)
+    advice = "" if untried else f" {_wall_advice()}"
+    return CaptureWalledError(
+        f"Anti-bot wall served for {url}: {reason}. {routes}{advice}",
+        reason=reason,
+        **kwargs,
+    )
+
+
+def extract_article(url: str, *, budget_s: float | None = None) -> CapturedContent:
+    """Fetch a URL and extract its article content as markdown.
+
+    Routes, in order: direct; the proxy, if one is set and the page is
+    missing, short, blank or a bot check; the headless browser, if the page
+    is still missing, blank or a bot check. A missing page ("page not found")
+    never starts the browser.
+
+    With `budget_s`, fetching stops after about that many seconds and the
+    browser is never started. The routes left out are named in the error's
+    `untried`, for the job queue to run.
+    """
+    budget = _Budget(budget_s)
+    tried: list[str] = []
+    untried: list[str] = []
+    page: _Page | None = None
+
+    def attempt(route: str, fetch) -> None:
+        nonlocal page
+        html, note = fetch()
+        if not html:
+            tried.append(f"{route} ({note})")
+            return
+        new = _Page.read(html, url)
+        tried.append(f"{route} ({new.kind})" if new.kind else route)
+        if new.better_than(page):
+            if page is not None:
+                logger.info("extract via %s improved content for %s", route, url)
+            page = new
+
+    attempt(_ROUTE_DIRECT, lambda: _direct_attempt(url, budget))
+
+    wants_more = page is None or page.kind != _PAGE_OK or page.length < _SHORT_TEXT_CHARS
+    if wants_more and get_proxy():
+        if budget.left() >= _PROXY_MIN_S:
+            attempt(_ROUTE_PROXY, lambda: _proxy_attempt(url, budget))
+        else:
+            untried.append(_ROUTE_PROXY)
+
+    if page is None or page.kind in (_PAGE_BLANK, _PAGE_WALL):
+        if budget.limited:
+            untried.append(_ROUTE_BROWSER)
+        else:
+            attempt(_ROUTE_BROWSER, lambda: _browser_attempt(url))
+
+    if page is None or page.kind != _PAGE_OK:
+        raise _capture_failure(url, page, tried, untried)
 
     # Clean up empty image tags and table artifacts
-    text = re.sub(r"!\[\]\(\)\s*\|?\s*", "", text)
+    text = re.sub(r"!\[\]\(\)\s*\|?\s*", "", page.text or "")
     text = re.sub(r"^\|?\s*\n", "", text, flags=re.MULTILINE)
     text = text.lstrip("\n")
 
     return CapturedContent(
         url=url,
-        title=title or "Untitled",
+        title=page.title or "Untitled",
         content_markdown=text,
         content_type=ContentType.ARTICLE,
-        author=author,
+        author=page.author,
     )
