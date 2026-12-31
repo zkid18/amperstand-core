@@ -16,9 +16,10 @@ from amperstand_core.extractor import (
     is_linkedin_url,
     is_youtube_url,
 )
-from amperstand_core.feed import parse_feed
+from amperstand_core.feed import FeedEntry, parse_feed
 from amperstand_core.linkedin import extract_linkedin
-from amperstand_core.store import MarkdownStore
+from amperstand_core.models import CapturedContent
+from amperstand_core.store import DocMeta, MarkdownStore
 from amperstand_core.youtube import extract_youtube
 
 from amperstand_core.server.feed_registry import FeedRegistry
@@ -106,6 +107,7 @@ class FeedListItem(BaseModel):
     last_sync_at: str | None = None
     last_status: str | None = None
     last_error: str | None = None
+    last_new_at: str | None = None  # last sync that added something
 
 
 class FeedListResponse(BaseModel):
@@ -160,6 +162,80 @@ def _capture_entry(entry_url: str):
     if is_linkedin_url(entry_url):
         return extract_linkedin(entry_url)
     return extract_article(entry_url)
+
+
+def _is_article(url: str) -> bool:
+    """Whether the entry is read as a web page. A feed's text can't stand in
+    for a YouTube transcript or a LinkedIn post."""
+    return not (is_youtube_url(url) or is_linkedin_url(url))
+
+
+def _add_entry(
+    store: MarkdownStore, entry: FeedEntry, *, feed_url: str, tags: list[str]
+) -> tuple[DocMeta, bool]:
+    """Save one entry. Returns its doc and whether the doc is new.
+
+    When an article's page can't be read and the feed carries the whole post,
+    the post is saved from the feed's text with `captured_from: feed`. A page
+    can fail for a moment, so each later call tries it again and replaces the
+    text once it can be read. Raises when there is nothing to save.
+    """
+    existing = store.find_by_source(entry.url)
+    placeholder = existing is not None and existing.extra.get("captured_from") == "feed"
+    if existing is not None and not placeholder:
+        return existing, False
+    try:
+        content = _capture_entry(entry.url)
+        captured_from = "page" if placeholder else None
+    except Exception as exc:
+        if placeholder:
+            log.info("%s: page still not readable, keeping the feed's text: %s", entry.url, exc)
+            return existing, False
+        text = entry.full_text() if _is_article(entry.url) else None
+        if text is None:
+            raise
+        log.info("%s: page not readable, using the feed's text: %s", entry.url, exc)
+        content = CapturedContent(
+            url=entry.url, title=entry.title, author=entry.author, content_markdown=text,
+        )
+        captured_from = "feed"
+
+    fm: dict = {
+        "title": content.title,
+        # A placeholder's source makes the store replace it in place.
+        "source": existing.source if placeholder else content.url,
+        "type": content.content_type.value,
+    }
+    author = getattr(content, "author", None) or entry.author
+    if author:
+        fm["author"] = author
+    if captured_from:
+        fm["captured_from"] = captured_from
+    if not placeholder:
+        # Feed metadata fills in gaps the extractor missed. captured_at gets
+        # the feed's published timestamp so timeline views show essays in
+        # publication order, not import order. A replaced placeholder keeps
+        # its date, tags and feed_url.
+        fm["feed_url"] = feed_url
+        if tags:
+            fm["tags"] = list(tags)
+        if entry.published is not None:
+            fm["captured_at"] = entry.published
+    try:
+        doc = store.create(to_markdown(content), fm)
+    except Exception:
+        log.exception("feed entry %s: saving failed", entry.url)
+        raise
+    return doc.meta, not placeholder
+
+
+def _newest(entries: list[FeedEntry]) -> FeedEntry | None:
+    """The entry with the latest date, or the first one when none is dated.
+    Most feeds list the newest entry first, but not all of them."""
+    dated = [e for e in entries if e.published is not None]
+    if dated:
+        return max(dated, key=lambda e: e.published)
+    return entries[0] if entries else None
 
 
 def _parse(url: str):
@@ -231,52 +307,20 @@ def ingest(
     failed: list[FeedFailedItem] = []
 
     for entry in considered:
-        existing = store.find_by_source(entry.url)
-        if existing is not None:
+        try:
+            doc, new = _add_entry(store, entry, feed_url=req.url, tags=req.tags)
+        except Exception as exc:
+            log.warning("feed entry %s not saved: %s", entry.url, exc)
+            failed.append(FeedFailedItem(url=entry.url, title=entry.title, error=str(exc)))
+            continue
+        if new:
+            captured.append(FeedCapturedItem(
+                url=entry.url, title=doc.title or entry.title, doc_id=doc.id,
+            ))
+        else:
             skipped.append(FeedEntryStatus(
-                url=entry.url, title=entry.title, status="skip",
-                existing_doc_id=existing.id,
+                url=entry.url, title=entry.title, status="skip", existing_doc_id=doc.id,
             ))
-            continue
-
-        try:
-            content = _capture_entry(entry.url)
-        except Exception as exc:
-            log.warning("feed ingest extract failed for %s: %s", entry.url, exc)
-            failed.append(FeedFailedItem(
-                url=entry.url, title=entry.title, error=str(exc),
-            ))
-            continue
-
-        # Feed metadata fills in gaps the extractor missed. captured_at gets
-        # the feed's published timestamp so timeline views show essays in
-        # publication order, not import order.
-        fm: dict = {
-            "title": content.title,
-            "source": content.url,
-            "type": content.content_type.value,
-            "feed_url": req.url,
-        }
-        author = getattr(content, "author", None) or entry.author
-        if author:
-            fm["author"] = author
-        if req.tags:
-            fm["tags"] = list(req.tags)
-        if entry.published is not None:
-            fm["captured_at"] = entry.published
-
-        try:
-            doc = store.create(to_markdown(content), fm)
-        except Exception as exc:
-            log.exception("feed ingest store.create failed for %s", entry.url)
-            failed.append(FeedFailedItem(
-                url=entry.url, title=entry.title, error=str(exc),
-            ))
-            continue
-
-        captured.append(FeedCapturedItem(
-            url=entry.url, title=content.title or entry.title, doc_id=doc.meta.id,
-        ))
 
     return FeedIngestResponse(
         feed_title=info.title,
@@ -314,45 +358,32 @@ def _ingest_one_feed_into_registry(
 
     all_entries = info.entries or []
     considered = all_entries[:limit]
-    captured = skipped = failed = 0
+    captured = skipped = 0
+    errors: list[str] = []
+    newest = _newest(considered)
+    newest_failed = False
 
     for entry in considered:
-        existing = store.find_by_source(entry.url)
-        if existing is not None:
-            skipped += 1
-            continue
         try:
-            content = _capture_entry(entry.url)
+            _, new = _add_entry(store, entry, feed_url=url, tags=extra_tags)
         except Exception as exc:
-            log.warning("registry-sync extract failed for %s: %s", entry.url, exc)
-            failed += 1
+            log.warning("feed entry %s not saved: %s", entry.url, exc)
+            errors.append(f"{entry.url}: {exc}")
+            newest_failed |= entry is newest
             continue
-        fm: dict = {
-            "title": content.title,
-            "source": content.url,
-            "type": content.content_type.value,
-            "feed_url": url,
-        }
-        author = getattr(content, "author", None) or entry.author
-        if author:
-            fm["author"] = author
-        if extra_tags:
-            fm["tags"] = extra_tags
-        if entry.published is not None:
-            fm["captured_at"] = entry.published
-        try:
-            store.create(to_markdown(content), fm)
-        except Exception as exc:
-            log.exception("registry-sync store.create failed for %s", entry.url)
-            failed += 1
-            continue
-        captured += 1
+        captured += new
+        skipped += not new
 
-    status = "failed" if (failed > 0 and captured == 0) else "ok"
-    _registry().record_sync(feed_id, status=status, error=None)
+    # Failing entries are tried again at the next sync. One old entry that
+    # never works doesn't make the feed fail; nothing new and a newest entry
+    # that can't be saved does.
+    failed = len(errors)
+    status = "failed" if newest_failed and not captured else "ok"
+    error = f"{failed} of {len(considered)} entries not saved, first: {errors[0]}" if errors else None
+    _registry().record_sync(feed_id, status=status, error=error, new=captured)
     return FeedSyncFeedResult(
         feed_id=feed_id, url=url, name=feed_row.get("name"),
-        status=status, captured=captured, skipped=skipped, failed=failed,
+        status=status, captured=captured, skipped=skipped, failed=failed, error=error,
     )
 
 

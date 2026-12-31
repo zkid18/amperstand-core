@@ -145,7 +145,7 @@ Run `mail-add` again with the same address to change its password. Accounts live
 ### `mail-status` — is every mailbox still delivering?
 
 ```bash
-amperstand-admin mail-status
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-status
 # personal (INBOX on imap.mail.example): ok
 #   last check    2026-01-05T09:00:12Z
 #   newest mail   2026-01-05T08:41:00Z
@@ -159,12 +159,20 @@ amperstand-admin mail-status
 
 `GET /sync/status` returns the same for mailboxes, plus RSS feeds and the newest document of each type.
 
+Mail the watcher could not save shows under `not saved`:
+
+- While the vault server is down or refuses the API key, the watcher waits and starts again from the same mail. Nothing is skipped.
+- If the server times out, drops the connection or answers with another 5xx error, that mail waits 5 minutes, then twice as long after each further failure, up to 6 hours. The other mail goes on. Such a mail is never given up.
+- Any other error is tried again on the next four checks. After that the mail is given up. `given up` lists the latest of them with UID, send date and error, followed by the `mail-resync` command that tries them again.
+
 ### `mail-resync` — go back and pick up missed mail
 
 ```bash
-amperstand-admin mail-resync --since 2026-01-01                       # every mailbox
-amperstand-admin mail-resync --since 2026-01-01 --account personal    # one of them
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-resync --since 2026-01-01                     # every mailbox
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-resync --since 2026-01-01 --account personal  # one of them
 ```
+
+`--account` takes the name `mail-status` shows. A mailbox can be resynced once the watcher has checked it.
 
 The running watcher picks the request up on its next check and goes through all mail since that date, read or unread. Mail that is already in the vault is recognised and not saved twice.
 

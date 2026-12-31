@@ -27,6 +27,7 @@ https://<your-domain>         # production behind Caddy
 | `/vault` | Vault CRUD | [Vault docs](/api-reference/vault-docs) |
 | `/vault/search`, `/vault/search/semantic`, `/vault/search/hybrid` | FTS5 + vector + hybrid search | [Vault search](/api-reference/vault-search) |
 | `/feeds` | RSS subscription registry | [Feeds](/api-reference/feeds) |
+| `/sync/status` | Each mailbox and feed: last check, newest item, last error, mail not saved | [`mail-status`](/admin-cli) |
 | `/chat` | Grounded RAG chat over a working set | (route exists; full docs TBD) |
 | `/admin/rotate-key` | Mint a new `AMPERSTAND_API_KEY` | [Create or rotate the API key](/api-key) |
 

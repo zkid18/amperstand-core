@@ -67,6 +67,19 @@ class FakeConnection:
     def logout(self):
         return "BYE", [b""]
 
+    def close(self):
+        return "OK", [b""]
+
+    # Sequence numbers are UIDs here, which is enough for `fetch_unseen`.
+    def search(self, charset, criterion: str):
+        return self.uid("SEARCH", charset, criterion)
+
+    def fetch(self, num, parts: str):
+        return self.uid("FETCH", num, parts)
+
+    def store(self, num, op: str, flags: str):
+        return self.uid("STORE", num, op, flags)
+
     def uid(self, command: str, *args):
         box = self.box
         if command == "SEARCH":

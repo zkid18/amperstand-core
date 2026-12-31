@@ -1,9 +1,10 @@
-"""The mail settings `amperstand email ...` kept in `~/.amperstand/`.
+"""The mail settings in `~/.amperstand/`.
 
-The laptop CLI dropped its email commands, but servers set up with them still
-have their accounts in `config.json` and their always-save senders and list of
-saved mail in `state.json`. The watcher reads and writes the same two files, so
-an existing server carries on with nothing to migrate.
+`config.json` holds the accounts (`imap_accounts`, or the single `imap` of the
+oldest layout). `state.json` holds the always-save senders (`email_senders`)
+and the source of every mail saved (`captured`). These are the files and keys
+of the `amperstand` CLI's `email` commands, so accounts set up with them work
+here as they are.
 """
 
 from __future__ import annotations

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import shlex
 import threading
 from datetime import date, timezone
 from email.message import EmailMessage
@@ -24,8 +25,11 @@ from amperstand_core.server.admin_cli.config import AdminConfig
 
 logger = logging.getLogger("amperstand.mail")
 
-# The server is down or refuses us. Any other answer is about the one mail.
+# The server is down or refuses us: nothing can be saved, so the mailbox waits.
 _NOT_THE_MAIL = {401, 403, 502, 503, 504}
+# No complete answer for this mail, or any other 5xx: this mail is tried again
+# later while the others go on. Any other error is about the mail itself.
+_MAY_PASS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
 
 def run_watch(cfg: AdminConfig, *, base_url: str, interval: int) -> None:
@@ -91,8 +95,12 @@ def saver(settings: MailSettings, vault: VaultBackend, account: str):
         except BackendError as exc:
             cause = exc.__cause__
             status = cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None
-            if isinstance(cause, httpx.ConnectError) or status in _NOT_THE_MAIL:
+            if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout)) or status in _NOT_THE_MAIL:
                 raise imap.TryLater(str(exc)) from exc
+            if isinstance(cause, _MAY_PASS) or (status or 0) >= 500:
+                # Slow, restarted or broken mid-request: try this one again
+                # later, without holding up the rest.
+                raise imap.TryMailLater(str(exc)) from exc
             raise
         settings.mark_saved(content.url)
         logger.info("[%s] saved %s", account, doc.get("id"))
@@ -147,8 +155,17 @@ def run_status(cfg: AdminConfig) -> None:
         typer.echo(f"  last check    {s.last_check_at or 'never'}")
         typer.echo(f"  newest mail   {s.last_message_at or 'none seen'}")
         typer.echo(f"  last saved    {s.last_saved_at or 'nothing'}")
-        if s.retry or s.gave_up:
-            typer.echo(f"  not saved     {len(s.retry)} to retry, {s.gave_up} given up")
+        to_retry = set(s.retry) | set(s.waiting)
+        if to_retry or s.gave_up:
+            typer.echo(f"  not saved     {len(to_retry)} to retry ({len(s.waiting)} waiting on the "
+                       f"server), {s.gave_up} given up")
+        latest = sorted(s.gave_up_mail.items(), key=lambda kv: kv[1].get("at") or "")[-5:]
+        for uid, g in latest:
+            typer.echo(f"  given up      mail {uid} sent {g.get('sent') or '?'}: {g.get('error')}")
+        sent = sorted(g["sent"] for g in s.gave_up_mail.values() if g.get("sent"))
+        if sent:
+            typer.echo("  to try again  amperstand-admin mail-resync "
+                       f"--since {sent[0][:10]} --account {shlex.quote(s.account)}")
         if s.last_error:
             typer.echo(f"  last error    {s.last_error_at}  {s.last_error}")
 
