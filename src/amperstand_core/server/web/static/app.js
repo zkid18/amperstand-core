@@ -64,6 +64,8 @@ function askForKey(problem) {
 
 const WRONG_KEY =
   "The server refused this key. It has to be the vault's own key, not the password of a connector or app.";
+const UNSENDABLE_KEY =
+  "This key has characters that can't be sent, such as curly quotes from a paste. Type it again, or paste it as plain text.";
 
 async function api(path, opts = {}) {
   const key = getKey();
@@ -73,8 +75,12 @@ async function api(path, opts = {}) {
   }
   // A header can't hold every character, and fetch would fail as if the
   // server were down.
-  const sendable = /^[\x21-\x7e]+$/.test(key);
-  const r = sendable && await fetch(path, {
+  if (!/^[\x21-\x7e]+$/.test(key)) {
+    localStorage.removeItem(KEY_STORAGE);
+    askForKey(UNSENDABLE_KEY);
+    throw new Error("unauthorized");
+  }
+  const r = await fetch(path, {
     ...opts,
     headers: {
       "Content-Type": "application/json",
@@ -82,7 +88,7 @@ async function api(path, opts = {}) {
       Authorization: "Bearer " + key,
     },
   });
-  if (!sendable || r.status === 401) {
+  if (r.status === 401) {
     localStorage.removeItem(KEY_STORAGE);
     askForKey(WRONG_KEY);
     throw new Error("unauthorized");
@@ -342,30 +348,45 @@ function renderDoc(doc) {
 
 // The text of a doc comes from mails and web pages. In a sandbox without
 // `allow-scripts` nothing in it can run, so it can't reach the stored key.
-// `allow-same-origin` only lets this page look in, to fit the height and fill
-// in the images.
+// `allow-same-origin` only lets this page look in, to fit the height, follow
+// in-page links and fill in the images.
+//
+// The text is written into the frame's empty document instead of `srcdoc`, so
+// all of that starts at once. With `srcdoc` it waited for the frame's `load`,
+// which comes only after every remote image in a mail has arrived.
 function showBody(docId, html) {
   const frame = document.createElement("iframe");
   frame.className = "doc-frame";
   frame.title = "Document text";
   frame.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
-  frame.srcdoc = `<!DOCTYPE html><html><head><base target="_blank">
-    <link rel="stylesheet" href="/ui/static/app.css"></head>
-    <body class="framed"><div class="doc-body">${html}</div></body></html>`;
-  frame.addEventListener("load", () => {
-    const inside = frame.contentDocument;
-    if (!inside) return;
-    const fit = () => { frame.style.height = inside.documentElement.offsetHeight + "px"; };
-    fit();
-    new ResizeObserver(fit).observe(inside.documentElement);
-    // Footnotes stay in the frame; every other link opens a new tab.
-    inside.querySelectorAll('a[href^="#"]').forEach((a) => { a.target = "_self"; });
-    // Embedded images use doc-relative links (./{id-slug}/photo.jpg) that the
-    // browser can't fetch directly — the asset route needs a Bearer key. Pull
-    // each one as an authed blob and swap in an object URL.
-    hydrateDocImages(docId, inside);
-  });
   document.querySelector("article.doc").appendChild(frame);
+  const inside = frame.contentDocument;
+  inside.open();
+  inside.write(`<!DOCTYPE html><html><head><base target="_blank">
+    <link rel="stylesheet" href="/ui/static/app.css"></head>
+    <body class="framed"><div class="doc-body">${html}</div></body></html>`);
+  inside.close();
+  const fit = () => { frame.style.height = inside.documentElement.offsetHeight + "px"; };
+  fit();
+  new ResizeObserver(fit).observe(inside.documentElement);
+  inside.addEventListener("click", (e) => followInPageLink(e, inside));
+  // Embedded images use doc-relative links (./{id-slug}/photo.jpg) that the
+  // browser can't fetch directly — the asset route needs a Bearer key. Pull
+  // each one as an authed blob and swap in an object URL.
+  hydrateDocImages(docId, inside);
+}
+
+// A link to #section or a footnote scrolls to its target. Left alone, it
+// would open the vault page in a new tab, as every other link opens a new tab
+// through <base target="_blank">.
+function followInPageLink(e, inside) {
+  const a = e.target.closest && e.target.closest('a[href^="#"]');
+  if (!a) return;
+  e.preventDefault();
+  let id = a.getAttribute("href").slice(1);
+  try { id = decodeURIComponent(id); } catch (_) { /* keep it as written */ }
+  const target = id && (inside.getElementById(id) || inside.getElementsByName(id)[0]);
+  if (target) target.scrollIntoView();
 }
 
 // Fetch embedded doc images through the authed asset route and swap each
@@ -387,6 +408,9 @@ async function hydrateDocImages(docId, within) {
       img.src = URL.createObjectURL(blob);
       img.style.maxWidth = "100%";
     } catch (e) {
+      // The key was refused and the form is up; more requests would only
+      // replace it with one that doesn't say why.
+      if (e.message === "unauthorized") return;
       img.alt = "image failed to load";
     }
   }
