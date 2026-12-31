@@ -15,6 +15,7 @@ from amperstand_core.server.admin_cli.commands import backup as backup_cmd
 from amperstand_core.server.admin_cli.commands import classifier as classifier_cmd
 from amperstand_core.server.admin_cli.commands import feeds_sync as feeds_sync_cmd
 from amperstand_core.server.admin_cli.commands import integrity as integrity_cmd
+from amperstand_core.server.admin_cli.commands import mail as mail_cmd
 from amperstand_core.server.admin_cli.commands import reindex as reindex_cmd
 from amperstand_core.server.admin_cli.commands import rerank_check as rerank_check_cmd
 from amperstand_core.server.admin_cli.commands import rotate_key as rotate_key_cmd
@@ -183,6 +184,64 @@ def feeds_sync(
 ) -> None:
     """Trigger POST /feeds/sync against the local server (used by amperstand-feed-sync.service)."""
     feeds_sync_cmd.run(_resolve(env_file), base_url=base_url)
+
+
+@app.command(name="mail-watch")
+def mail_watch(
+    env_file: EnvFileOpt = None,
+    base_url: Annotated[
+        str, typer.Option("--base-url", help="Local server URL.")
+    ] = "http://127.0.0.1:8765",
+    interval: Annotated[int, typer.Option("--interval", help="Seconds between looks.")] = 30,
+) -> None:
+    """Save newsletters from every mail account as they arrive (amperstand-email-watch.service)."""
+    mail_cmd.run_watch(_resolve(env_file), base_url=base_url, interval=interval)
+
+
+@app.command(name="mail-add")
+def mail_add(
+    server: Annotated[str, typer.Option("--server", prompt="IMAP server")],
+    email: Annotated[str, typer.Option("--email", prompt="Email address")],
+    password: Annotated[
+        str, typer.Option("--password", prompt="App password", hide_input=True)
+    ],
+    port: Annotated[int, typer.Option("--port")] = 993,
+    mailbox: Annotated[str, typer.Option("--mailbox")] = "INBOX",
+    name: Annotated[
+        str | None, typer.Option("--name", help="Label for logs and alerts (default: the address).")
+    ] = None,
+) -> None:
+    """Add a mail account, or change the password of one. Tries it before saving."""
+    mail_cmd.run_add(
+        server=server, email=email, password=password, port=port, mailbox=mailbox, name=name
+    )
+
+
+@app.command(name="mail-remove")
+def mail_remove(email: Annotated[str, typer.Argument(help="Address of the account.")]) -> None:
+    """Forget a mail account. What it brought in stays in the vault."""
+    mail_cmd.run_remove(email)
+
+
+@app.command(name="mail-status")
+def mail_status(env_file: EnvFileOpt = None) -> None:
+    """Show each watched mailbox: is it checked, newest mail, last save, last error."""
+    mail_cmd.run_status(_resolve(env_file))
+
+
+@app.command(name="mail-resync")
+def mail_resync(
+    since: Annotated[
+        str, typer.Option("--since", help="Go back to mail from this date on (YYYY-MM-DD).")
+    ],
+    account: Annotated[
+        str | None,
+        typer.Option("--account", help="Account name as mail-status shows it. None: every account."),
+    ] = None,
+    env_file: EnvFileOpt = None,
+) -> None:
+    """Look again at old mail, read or unread. Newsletters already saved are not duplicated."""
+    mail_cmd.run_resync(_resolve(env_file), since=since, account=account)
 
 
 @app.command()

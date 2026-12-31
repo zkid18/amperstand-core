@@ -38,6 +38,7 @@ from amperstand_core.server.capture_jobs import (
 )
 from amperstand_core.server.chat_api import router as chat_router
 from amperstand_core.server.feed_api import router as feed_router
+from amperstand_core.server.sync_api import router as sync_router
 from amperstand_core.server.transcribe_api import router as transcribe_router, runner as transcribe_runner
 from amperstand_core.server.vault_api import router as vault_router
 from amperstand_core.server.vault_api.auth import require_api_key
@@ -475,6 +476,7 @@ def create_app(*, docs_visible: bool | None = None) -> FastAPI:
 
     app.include_router(vault_router)
     app.include_router(feed_router)
+    app.include_router(sync_router)
     app.include_router(chat_router)
     app.include_router(transcribe_router)
     app.include_router(web_router)
