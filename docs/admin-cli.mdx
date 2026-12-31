@@ -83,9 +83,9 @@ Scales linearly: ~1 min per 5,000 docs on a 1-vCPU droplet. The semantic vector 
 ### `vec-rebuild` — backfill embeddings
 
 ```bash
-amperstand-admin vec-rebuild              # backfill only un-embedded docs
+amperstand-admin vec-rebuild              # embed docs without vectors or with changed sections
 amperstand-admin vec-rebuild --force      # drop and re-embed everything
-amperstand-admin vec-rebuild --dry-run    # show what would be embedded; no API calls
+amperstand-admin vec-rebuild --dry-run    # count the docs a run would embed; embeds nothing
 ```
 
 Requires `OPENAI_API_KEY` to be set in the env file. Costs ~$0.02 per 1,000 docs at `text-embedding-3-small` rates.

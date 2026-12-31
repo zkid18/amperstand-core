@@ -27,7 +27,7 @@ from threading import Timer
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from amperstand_core.search import SearchIndex
+from amperstand_core.search import DocInfo, SearchIndex
 from amperstand_core.search.parser import parse_sections
 from amperstand_core.store import frontmatter as fm
 from amperstand_core.store import paths as store_paths
@@ -107,7 +107,10 @@ class VaultWatcher(FileSystemEventHandler):
 
         try:
             sections = parse_sections(body, meta.get("title"))
-            self._index.upsert_doc_sections(doc_id, sections)
+            rel_path = str(path.relative_to(self._root)) if path.is_relative_to(self._root) else ""
+            self._index.upsert_doc_sections(
+                doc_id, sections, DocInfo.from_doc(_meta_from_frontmatter(meta, rel_path, body), body)
+            )
 
             # keep by-id pointing at the current location
             rel: str | None = None

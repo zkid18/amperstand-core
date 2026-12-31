@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from amperstand_core.search.filters import DocInfo
 from amperstand_core.search.index import SearchIndex
 from amperstand_core.search.parser import parse_sections
 from amperstand_core.store.events import ChangeEvent, ChangeKind
@@ -45,10 +46,12 @@ class SearchIndexer:
     def bootstrap(self, force: bool = False) -> int:
         """Reindex every doc the store knows about. Returns count.
 
-        force=False (default): no-op if the index already has data.
+        force=False (default): no-op if the index already has data, unless
+                               it was emptied for a new schema version and
+                               never refilled.
         force=True:           reset + rebuild.
         """
-        if not force and not self._index.is_empty():
+        if not force and not self._index.is_empty() and not self._index.needs_refill():
             return 0
         if force:
             self._index.reset()
@@ -60,6 +63,7 @@ class SearchIndexer:
                 count += 1
             except Exception:
                 logger.exception("bootstrap reindex failed for %s", meta.id)
+        self._index.mark_refilled()
         return count
 
     def rebuild_in_place(self) -> int:
@@ -76,6 +80,7 @@ class SearchIndexer:
                 count += 1
             except Exception:
                 logger.exception("rebuild reindex failed for %s", meta.id)
+        self._index.mark_refilled()
         return count
 
     # ── internal ────────────────────────────────────────────────────
@@ -83,4 +88,4 @@ class SearchIndexer:
     def _reindex_doc(self, doc_id: str) -> None:
         doc = self._store.get(doc_id)
         sections = parse_sections(doc.body, doc.meta.title)
-        self._index.upsert_doc_sections(doc_id, sections)
+        self._index.upsert_doc_sections(doc_id, sections, DocInfo.from_doc(doc.meta, doc.body))

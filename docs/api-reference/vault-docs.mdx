@@ -18,9 +18,13 @@ curl -H "Authorization: Bearer $KEY" \
 
 | Param | Type | Default | What |
 | --- | --- | --- | --- |
-| `limit` | int 1–500 | `50` | Max rows |
-| `type` | string | (all) | Filter: `article`, `youtube`, `linkedin`, `tweet`, `feed`, `email`, `note` |
-| `since` | ISO timestamp | (all time) | Only docs created after |
+| `limit` | int 1–500 | `100` | Max rows |
+| `order` | `updated` \| `captured` | `updated` | Newest first by this date |
+| `cursor` | string | — | `next_cursor` of the previous page |
+| `since` | ISO timestamp | (all time) | Only docs changed at or after it, whatever `order` is |
+| `captured_since`, `captured_until` | date or ISO timestamp | (all time) | Only docs captured in this range; dates work as in [search](/api-reference/vault-search) |
+| `author` | string, repeatable | (all) | Author name or sender address, matched as in [search](/api-reference/vault-search) |
+| `type` | string, repeatable | (all) | Doc type: `article`, `newsletter`, `video`, ... |
 
 ### Response
 

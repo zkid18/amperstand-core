@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from amperstand_core.search.models import Section
+from amperstand_core.search.text import split_front_matter
 
 _ATX_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -24,9 +25,12 @@ def parse_sections(body: str, doc_title: str | None = None) -> list[Section]:
       (level=0, title=None).
     - When `doc_title` is provided, it's prepended to every section's `path` so
       results read like "Doc Title > Heading > Subheading".
+    - YAML front matter at the top of the body is metadata, not text. Left in,
+      its closing `---` turns the last key into an h2.
     - Returns at least one section. An empty body produces a single preamble
       section with body="".
     """
+    _, body = split_front_matter(body)
     lines = body.splitlines(keepends=True)
     sections: list[Section] = []
     in_fence = False

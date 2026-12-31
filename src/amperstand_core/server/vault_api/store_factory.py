@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -54,8 +55,20 @@ class Indexers:
     vec_reason: str | None = None  # why vec is None, for the 503 detail
 
 
-@lru_cache(maxsize=1)
+# lru_cache alone lets concurrent first calls each build the graph. A first
+# build can take a while (refilling the keyword index after a schema change),
+# and each build loads the embedder, which for ONNX means another copy of the
+# model in memory. Requests that arrive meanwhile wait for the one build.
+_build_lock = threading.RLock()
+
+
 def get_indexers() -> Indexers:
+    with _build_lock:
+        return _build_indexers()
+
+
+@lru_cache(maxsize=1)
+def _build_indexers() -> Indexers:
     root = _resolve_data_dir()
     fts_index = SearchIndex(root / ".store" / "search.db")
 
@@ -163,5 +176,6 @@ def get_vec_unavailable_reason() -> str | None:
 
 def reset_store_cache() -> None:
     """Clear the cached singletons. Tests use this between cases."""
-    get_indexers.cache_clear()
+    with _build_lock:
+        _build_indexers.cache_clear()
     get_reranker.cache_clear()

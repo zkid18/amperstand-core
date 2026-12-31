@@ -44,13 +44,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 
 from amperstand_core.search.models import SearchResult
+from amperstand_core.search.text import searchable_text
 
 logger = logging.getLogger(__name__)
 
@@ -206,15 +209,59 @@ def _apply_scores(
         # Surface the rerank score on the SearchResult so the UI can show
         # "why this came back first" — negative so lower=better matches
         # the rest of the codebase's score convention.
-        SearchResult(
-            doc_id=c.doc_id,
-            section_title=c.section_title,
-            section_path=c.section_path,
-            snippet=c.snippet,
-            score=-scores.get(i, 0.0),
-        )
+        replace(c, score=-scores.get(i, 0.0))
         for i, c in indexed[:limit]
     ]
+
+
+class RerankCache:
+    """Recent rerank results, so the next page of a reranked search does not
+    rerank again: that costs seconds, and an LLM grader can order the same
+    candidates differently each time, which would repeat or skip results
+    between pages.
+
+    A result is reused while the query and the candidates sent to the
+    reranker are the same; a new doc that reaches them means a new rerank.
+    The unscored tail always comes from the current candidates.
+    """
+
+    def __init__(self, *, ttl_s: float = 300.0, size: int = 32,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl_s = ttl_s
+        self.size = size
+        self._clock = clock
+        self._entries: OrderedDict[tuple, tuple[float, RerankOutcome]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def rerank(
+        self,
+        reranker: BaseReranker,
+        query: str,
+        candidates: Sequence[SearchResult],
+        body_lookup: BodyLookup,
+        *,
+        limit: int = 10,
+    ) -> RerankOutcome:
+        candidates = list(candidates)
+        head = candidates[: reranker.max_candidates]
+        key = (id(reranker), reranker.kind, reranker.provider, query,
+               tuple((c.doc_id, tuple(c.section_path)) for c in head))
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and now - entry[0] < self.ttl_s:
+                self._entries.move_to_end(key)
+                cached = entry[1]
+                results = cached.results[: cached.pool] + candidates[cached.pool:]
+                return replace(cached, results=results[:limit])
+        outcome = reranker.rerank(query, candidates, body_lookup, limit=limit)
+        if outcome.applied and len(outcome.results) >= outcome.pool:
+            with self._lock:
+                self._entries[key] = (now, outcome)
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.size:
+                    self._entries.popitem(last=False)
+        return outcome
 
 
 def section_body_lookup(store: Any) -> BodyLookup:
@@ -222,13 +269,15 @@ def section_body_lookup(store: Any) -> BodyLookup:
     MarkdownStore, for the passages a reranker scores.
 
     Candidates often share a source doc, so each doc is parsed once per
-    lookup. A missing doc or section reads as "", which the reranker
-    replaces with the candidate's snippet.
+    lookup. A missing doc reads as "", which the reranker replaces with the
+    candidate's snippet. A section path the doc no longer has reads as the
+    whole doc's text: a vector embedded before the parser changed can carry
+    a path the current parse doesn't produce.
     """
     from amperstand_core.search.parser import parse_sections
     from amperstand_core.store.errors import NotFound
 
-    doc_cache: dict[str, dict[tuple, str]] = {}
+    doc_cache: dict[str, dict[tuple | None, str]] = {}
 
     def lookup(c: SearchResult) -> str:
         section_map = doc_cache.get(c.doc_id)
@@ -239,9 +288,13 @@ def section_body_lookup(store: Any) -> BodyLookup:
                 doc_cache[c.doc_id] = {}
                 return ""
             sections = parse_sections(doc.body, doc_title=doc.meta.title)
-            section_map = {tuple(s.path): s.body for s in sections}
+            # Without link targets: a passage is cut to max_chars, which one
+            # tracking link could fill on its own.
+            section_map = {tuple(s.path): searchable_text(s.body).strip() for s in sections}
+            section_map[None] = "\n\n".join(filter(None, section_map.values()))
             doc_cache[c.doc_id] = section_map
-        return section_map.get(tuple(c.section_path), "")
+        path = tuple(c.section_path)
+        return section_map[path] if path in section_map else section_map.get(None, "")
 
     return lookup
 

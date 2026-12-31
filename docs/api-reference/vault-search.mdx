@@ -16,32 +16,46 @@ Three endpoints. Same input shape; different cost/quality trade-offs.
 | Field | Type | Default | What |
 | --- | --- | --- | --- |
 | `q` | string | required | Free-text query |
-| `limit` | int 1–100 | `10` | Max results |
-| `type` | string | (all) | Filter by doc type |
-| `since` | ISO timestamp | (all) | Only docs created after |
-| `rerank` | bool | `false` (hybrid only) | Enable LLM rerank on top-K |
+| `limit` | int 1–100 | `20` | Max results |
+| `offset` | int 0–500 | `0` | Results to skip, for the next page |
+| `since` | date or ISO date-time | (all) | Only docs captured on or after it |
+| `until` | date or ISO date-time | (all) | Only docs captured up to it; a date includes that whole day |
+| `author` | string or list | (all) | Author name or sender address. Each word matches the start of a word, so `ann` finds Ann but not Joanne. Case and accents don't matter; a list matches any |
+| `type` | string or list | (all) | Doc type: `newsletter`, `article`, `video`, ... |
+| `group_by` | `section` \| `doc` | `section` | `doc` gives one result per doc: its best section |
+| `prefer_recent` | bool | `false` | Newer docs move up among the best matches |
+| `rerank` | bool | `false` (hybrid only) | Re-score the top candidates |
+
+Dates are UTC: `"since": "2026-12-01"` starts at midnight UTC, and `"until": "2026-12-31"` includes that whole UTC day. For another time zone, give a date-time with its offset, such as `2026-12-01T00:00:00-05:00`.
+
+A newsletter counts as captured when it was sent, a feed item when it was published, anything else when it was saved. Some newsletters are stored with the sender's local time marked as UTC; near midnight, a date filter can put one of them on the neighbouring day. Filters apply before ranking: a narrow filter fills the page whenever enough docs match it.
 
 ## Response (all three)
 
 ```json
 {
-  "items": [
+  "results": [
     {
-      "id": "01JK...",
+      "doc_id": "01JK...",
       "title": "Why hardware development is hard",
-      "source": "https://danluu.com/...",
+      "author": "Dan Luu",
       "type": "article",
-      "snippet": "...the lead time on silicon is measured in months...",
-      "score": 0.87,
-      "rerank_score": 0.92        // only present when rerank=true
+      "source": "https://danluu.com/...",
+      "captured_at": "2026-05-02T00:00:00Z",
+      "section_title": "Lead times",
+      "section_path": ["Why hardware development is hard", "Lead times"],
+      "snippet": "...the lead time on <mark>silicon</mark> is measured in months...",
+      "score": -0.031,
+      "matches": 3
     }
   ],
-  "took_ms": 47,
-  "mode": "hybrid"
+  "has_more": true,
+  "applied": {"since": "2026-01-01", "group_by": "doc", "prefer_recent": false, "offset": 0},
+  "meta": {"mode": "hybrid", "warnings": []}
 }
 ```
 
-`score` is mode-specific (FTS5 bm25 vs vector cosine vs fused). `rerank_score` is the LLM's quality estimate, 0–1.
+Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer. A server ignores request fields it doesn't know, so check `applied` before trusting a filter. `meta.warnings` says when a query was answered in another way than asked. A query with no word to look for, such as only emoji, finds nothing by keyword; `hybrid` answers it from vectors alone.
 
 ## POST /vault/search
 
@@ -54,7 +68,17 @@ curl -X POST http://localhost:8765/vault/search \
     -d '{"q":"hardware development", "limit":10}'
 ```
 
-Supports FTS5 query syntax: `"exact phrase"`, `term1 OR term2`, `term -exclude`, `NEAR(a b, 5)`.
+`mode` picks how the words are read:
+
+| `mode` | Meaning |
+| --- | --- |
+| `any` (default) | Any word may match; the best matches come first |
+| `keyword` | Every word must match. `"exact phrase"`, `-exclude`, `a OR b`, `prefix*`. When no section has every word it answers like `any` and says so in `meta.warnings` |
+| `fts` | Raw [FTS5 syntax](https://www.sqlite.org/fts5.html#full_text_query_syntax), including `NEAR(a b, 5)`. A query FTS5 can't parse is answered like `keyword`, with a warning |
+| `substring` | Every word must match, with no operators |
+| `semantic`, `hybrid` | Same as the endpoints below |
+
+With `group_by: "doc"`, a doc's title and author are searched along with its text; with `section`, each section matches on its own heading and text. English words match their other forms (`prediction` finds `predictions`). Link addresses are not searched.
 
 ## POST /vault/search/semantic
 
@@ -69,11 +93,7 @@ curl -X POST http://localhost:8765/vault/search/semantic \
 
 Embeddings are generated at capture time via OpenAI (`text-embedding-3-small`, 1536d → stored as 512d). The server reads `OPENAI_API_KEY` from its env — without it, this endpoint returns `503: semantic search disabled`. See [Configuration](/configuration) for the full env-var reference and [Embedding setup](/quickstart#3-set-up-embeddings) for the install flow.
 
-To backfill embeddings on docs captured before `OPENAI_API_KEY` was set:
-
-```bash
-amperstand-admin vec_rebuild
-```
+Docs without vectors, or whose sections differ from the ones embedded, get them from `amperstand-admin vec-rebuild`; see [Admin CLI](/admin-cli).
 
 ## POST /vault/search/hybrid
 
@@ -86,11 +106,21 @@ curl -X POST http://localhost:8765/vault/search/hybrid \
     -d '{"q":"that post about why chips take so long", "rerank":true, "limit":10}'
 ```
 
-Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports.
+Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports. The server keeps a rerank for five minutes, so the next page of the same query (another `offset`) neither waits for the reranker again nor changes order; a new doc that reaches the reranked candidates starts a new rerank.
 
 <Note>
 Rerank runs on the server's configured provider; see [Rerank providers](/rerank). When no provider is usable, `"rerank": true` requests get a `503` naming the reason; send `"rerank": false` for the fused results.
 </Note>
+
+## Who is in the vault
+
+`GET /vault/authors` lists author names with the number of docs and the newest date, most docs first. It takes `since`, `until`, `type` and `limit`. The names work in the `author` filter:
+
+```bash
+curl -H "Authorization: Bearer $KEY" "http://localhost:8765/vault/authors?since=2026-12-01&type=newsletter"
+```
+
+To list one author's docs newest first, use [`GET /vault`](/api-reference/vault-docs) with `author`, `type`, `captured_since` and `captured_until`.
 
 ## Picking a mode
 
