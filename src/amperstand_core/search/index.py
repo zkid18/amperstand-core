@@ -88,6 +88,8 @@ class SearchIndex:
         again while the first refills it.
         """
         conn = self._conn
+        if self._is_current():
+            return  # the common open: nothing to write, so no write lock
         previous, conn.isolation_level = conn.isolation_level, None
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -331,6 +333,17 @@ class SearchIndex:
             "SELECT value FROM meta WHERE key='schema_version'"
         ).fetchone()
         return int(row[0]) if row else 0
+
+    def _is_current(self) -> bool:
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key='schema_version'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False  # no meta table: a new file
+        present = {name for (name,) in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN (?, ?, ?)", _TABLES)}
+        return row is not None and int(row[0]) == SCHEMA_VERSION and present == set(_TABLES)
 
     def reset(self) -> None:
         with self._conn:

@@ -515,6 +515,19 @@ def test_an_old_index_opened_twice_at_once_is_emptied_once(tmp_path: Path) -> No
     assert not opened["index"].is_empty()
 
 
+def test_opening_a_current_index_does_not_wait_for_a_writer(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "search.db"
+    SearchIndex(path).close()
+    writer = sqlite3.connect(path, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")  # the watcher, mid-write
+    started = time.monotonic()
+    SearchIndex(path).close()
+    assert time.monotonic() - started < 1.0
+    writer.execute("ROLLBACK")
+
+
 def test_is_empty_flips_after_first_upsert(index: SearchIndex) -> None:
     assert index.is_empty()
     index.upsert_doc_sections("d", [_section("A", "alpha")])
