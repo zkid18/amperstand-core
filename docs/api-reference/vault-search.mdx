@@ -76,7 +76,7 @@ curl -X POST http://localhost:8765/vault/search \
 | `substring` | Every word must match, with no operators |
 | `semantic`, `hybrid` | Same as the endpoints below |
 
-Titles and authors are searched along with the text. English words match their other forms (`prediction` finds `predictions`). Link addresses are not searched.
+With `group_by: "doc"`, a doc's title and author are searched along with its text; with `section`, each section matches on its own heading and text. English words match their other forms (`prediction` finds `predictions`). Link addresses are not searched.
 
 ## POST /vault/search/semantic
 

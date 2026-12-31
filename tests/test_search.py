@@ -322,8 +322,27 @@ def test_keyword_mode_survives_punctuation(posts: SearchIndex, query: str) -> No
 
 def test_keyword_mode_needs_every_word_but_not_in_the_body(posts: SearchIndex) -> None:
     # 2027 is only in the doc title, Park only in the author.
-    assert [h.doc_id for h in posts.search("pricing 2027 park", mode="keyword")] == ["new"]
-    assert posts.search("pricing 2031", mode="keyword") == []
+    hits = posts.search("pricing 2027 park", mode="keyword", one_per_doc=True)
+    assert [h.doc_id for h in hits] == ["new"]
+    assert posts.search("pricing 2031", mode="keyword", one_per_doc=True) == []
+
+
+def test_sections_match_on_their_own_text_only(index: SearchIndex) -> None:
+    """A word in the doc title or author is on every section; one result per
+    section would then return the whole doc."""
+    index.upsert_doc_sections(
+        "zebra",
+        [Section(title=f"S{j}", level=2, path=["Zebra handbook", f"S{j}"], body="plain words")
+         for j in range(30)],
+        DocInfo("zebra", title="Zebra handbook", author="Cy Zebrowski", author_key="cy zebrowski"),
+    )
+    index.upsert_doc_sections(
+        "other", [Section(title="Animals", level=2, path=["Other", "Animals"], body="a zebra once")],
+        DocInfo("other", title="Other"),
+    )
+    for mode in ("any", "keyword", "substring", "fts"):
+        assert [h.doc_id for h in index.search("zebra", mode=mode)] == ["other"], mode
+    assert {h.doc_id for h in index.search("zebra", mode="any", one_per_doc=True)} == {"zebra", "other"}
 
 
 def test_keyword_mode_phrase_exclude_or_and_prefix(posts: SearchIndex) -> None:
@@ -337,7 +356,8 @@ def test_keyword_mode_phrase_exclude_or_and_prefix(posts: SearchIndex) -> None:
 
 
 def test_words_match_their_other_forms(posts: SearchIndex) -> None:
-    assert posts.search("prediction price", mode="keyword")[0].doc_id == "old"
+    assert posts.search("prediction price", mode="keyword", one_per_doc=True)[0].doc_id == "old"
+    assert posts.search("prices", mode="keyword")[0].doc_id in {"old", "new"}
 
 
 def test_any_mode_treats_operator_words_as_text(posts: SearchIndex) -> None:

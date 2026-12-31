@@ -98,8 +98,9 @@ class SearchOptions(BaseModel):
     )
     group_by: Literal["section", "doc"] = Field(
         default="section",
-        description="'section': a doc can fill several results. 'doc': one result per doc, its "
-        "best section, with `matches` saying how many of its sections matched.",
+        description="'section': each section is a result, matched on its own heading and text. "
+        "'doc': one result per doc, its best section, with the doc's title and author searched "
+        "too and `matches` saying how many of its sections matched.",
     )
     prefer_recent: bool = Field(
         default=False,

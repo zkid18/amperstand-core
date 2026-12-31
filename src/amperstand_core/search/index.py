@@ -174,21 +174,24 @@ class SearchIndex:
             raise SearchError("limit out of range (1..1000)")
 
         match_query = _build_match(query, mode)
+        if not one_per_doc:
+            # The doc title and author are on every section of a doc. Where
+            # each section is a result of its own, matching them would let
+            # one doc fill the page, so only the section's heading and text
+            # count.
+            match_query = f"{{section_title section_body}} : ({match_query})"
         # bm25 weights are positional, one per column INCLUDING UNINDEXED
         # ones (their weight is ignored but the slot is needed): doc_id,
         # section_path, section_title, section_body, content_hash, doc_title,
         # author. A heading hit counts 5x so that an essay titled "how to make
-        # wealth" beats an email that repeats the words. The doc title is on
-        # every section of the doc: strong when each doc gets one result, weak
-        # otherwise, or one well-titled doc would fill the page.
-        title_weight = 3.0 if one_per_doc else 0.5
+        # wealth" beats an email that repeats the words.
         condition, params = "", []
         if filters:
             where, params = filters.where()
             condition = f"AND doc_id IN (SELECT doc_id FROM doc_info WHERE {where}) "
         matching = (
             "SELECT rowid AS rid, doc_id, section_path, section_title, "
-            f"       bm25(sections, 0.0, 0.0, 5.0, 1.0, 0.0, {title_weight}, 2.0) AS score "
+            "       bm25(sections, 0.0, 0.0, 5.0, 1.0, 0.0, 3.0, 2.0) AS score "
             "FROM sections "
             f"WHERE sections MATCH ? {condition}"
         )

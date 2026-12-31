@@ -83,7 +83,8 @@ def test_filters_that_the_docs_promise_are_applied(client: TestClient) -> None:
     assert set(_ids(data)) == {ids["bo"], ids["video"]}
     assert data["applied"] == {"since": "2026-12-01", "group_by": "doc",
                                "prefer_recent": False, "offset": 0}
-    assert _ids(_search(client, q="forecasts", since="2026-12-01", type="newsletter")) == [ids["bo"]]
+    newsletters = _search(client, q="forecasts", since="2026-12-01", type="newsletter", group_by="doc")
+    assert _ids(newsletters) == [ids["bo"]]
     assert set(_ids(_search(client, q="forecasts", until="2024-12-31", group_by="doc"))) == {
         ids["ada2024"], ids["ada2025"]}
 
@@ -114,6 +115,16 @@ def test_one_result_per_doc_described_well_enough_to_judge(client: TestClient) -
     assert hit["matches"] >= 4
     assert "forecasts about item" in hit["snippet"]
     assert "click.example.com" not in hit["snippet"]
+
+
+def test_a_section_page_is_not_filled_by_the_doc_whose_title_matches(client: TestClient) -> None:
+    """Clients that ask for sections (the Telegram bot, older MCP servers) see
+    every doc that mentions the word, not 19 sections of the one titled with it."""
+    many = "\n\n".join(f"## S{j}\n\nplain words {j}" for j in range(30))
+    titled = _add(client, "Zebra handbook", "Cy", "", "2026-12-11T00:00:00Z", many)
+    other = _add(client, "Other", "Dee", "", "2026-12-11T00:00:00Z", "## Animals\n\nI saw a zebra once.")
+    assert _ids(_search(client, q="zebra", limit=20)) == [other]
+    assert set(_ids(_search(client, q="zebra", group_by="doc"))) == {titled, other}
 
 
 def test_a_title_is_found_even_when_the_body_never_repeats_it(client: TestClient) -> None:
