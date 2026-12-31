@@ -62,12 +62,12 @@ Returns the created doc (same shape as `GET /vault/{id}` below) with status `201
 
 ### Front matter in the body
 
-When a `body` starts with a YAML front matter block that names a `title`, `source` or `url`, the block moves into the doc's metadata and the stored body starts after it:
+When a `body` starts with a YAML front matter block that names a `title`, or a `source` or `url` that is a link, the block moves into the doc's metadata and the stored body starts after it:
 
 | In the block | Becomes |
 |---|---|
 | `title`, `type` | the same field, kept as written (`title: yes` is the text "yes") |
-| `source`, or `url` when there is no `source` | `source` |
+| `source` or `url`, whichever is a link (`source` first) | `source`. A `source` that isn't a link, such as `x.com`, becomes `site` |
 | `author` | `author`; a list is joined with commas, and `[[Name]]` links become `Name` |
 | `captured_at`, `captured`, `created`, `date` | `captured_at`: the first one that reads as a date |
 | `tags` | `tags`; a comma-separated string is split |

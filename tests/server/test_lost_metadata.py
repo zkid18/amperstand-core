@@ -121,6 +121,19 @@ def test_url_is_a_source() -> None:
     assert fm == {"source": "https://s.example/", "url": "https://u.example/"}
 
 
+def test_only_a_link_is_a_source() -> None:
+    # A web clipper's `source: x.com` names the site, not the post: seven
+    # different posts with it would all be taken for one.
+    block = "---\ntitle: T\nsource: x.com\nurl: https://x.com/a/status/1\n---\nHi\n"
+    _, fm = lift_front_matter(block, {})
+    assert fm == {"title": "T", "source": "https://x.com/a/status/1", "site": "x.com"}
+    _, fm = lift_front_matter("---\ntitle: T\nsource: x.com\n---\nHi\n", {})
+    assert fm == {"title": "T", "site": "x.com"}
+    assert lift_front_matter("---\nsource: x.com\n---\nHi\n", {}) == ("---\nsource: x.com\n---\nHi\n", {})
+    _, fm = lift_front_matter("---\ntitle: T\nsource: email://msg-id/a@b\n---\nHi\n", {})
+    assert fm["source"] == "email://msg-id/a@b"
+
+
 def test_titles_stay_as_written() -> None:
     _, fm = lift_front_matter("---\ntitle: yes\n---\nHi\n", {})
     assert fm == {"title": "yes"}
