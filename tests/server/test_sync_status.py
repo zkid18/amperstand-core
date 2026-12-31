@@ -66,3 +66,17 @@ def test_admin_shows_status_and_asks_for_a_resync(data_dir: Path) -> None:
     assert run(admin, ["mail-resync", "--since", "october"]).exit_code == 2
     assert run(admin, ["mail-resync", "--since", "2025-10-15", "--account", "x"]).exit_code == 1
     assert state_dir().is_dir()
+
+
+def test_status_shows_mail_still_to_save_and_given_up(data_dir: Path) -> None:
+    s = MailboxState.load(MAIN)
+    s.retry = {"7": 1}
+    s.waiting = {"8": {"tries": 2, "next_at": now_iso(), "sent": None, "error": "timed out"},
+                 "7": {"tries": 1, "next_at": now_iso(), "sent": None, "error": "timed out"}}
+    s.gave_up, s.gave_up_mail = 1, {"5": {"sent": "2026-12-30T08:00:00Z", "error": "422", "at": now_iso()}}
+    s.save()
+    [main] = [m for m in TestClient(app).get("/sync/status", headers=HEAD).json()["mailboxes"]
+              if m["account"] == "main"]
+    assert (main["to_retry"], main["waiting"], main["gave_up"]) == (2, 2, 1)
+    assert main["gave_up_mail"] == [{"uid": 5, "sent": "2026-12-30T08:00:00Z", "error": "422",
+                                     "at": s.gave_up_mail["5"]["at"]}]

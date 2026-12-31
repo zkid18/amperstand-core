@@ -123,17 +123,16 @@ Centroid-based similarity. "More like this one."
 # Subscribe
 curl -X POST -H "Authorization: Bearer $AMPERSTAND_API_KEY" \
      -H "Content-Type: application/json" \
-     -d '{"url": "https://danluu.com/atom.xml", "label": "Dan Luu"}' \
+     -d '{"url": "https://danluu.com/atom.xml", "name": "Dan Luu"}' \
      "$AMPERSTAND_BASE_URL/feeds/register"
 
 # List subscriptions
 curl -H "Authorization: Bearer $AMPERSTAND_API_KEY" \
      "$AMPERSTAND_BASE_URL/feeds"
 
-# Trigger a server-side sync (server has a cron; this just kicks it now)
+# Sync every enabled feed (the feed-sync timer also runs this on a schedule)
 curl -X POST -H "Authorization: Bearer $AMPERSTAND_API_KEY" \
-     -H "Content-Type: application/json" \
-     -d '{}' "$AMPERSTAND_BASE_URL/feeds/sync"
+     "$AMPERSTAND_BASE_URL/feeds/sync"
 
 # Unsubscribe
 curl -X DELETE -H "Authorization: Bearer $AMPERSTAND_API_KEY" \

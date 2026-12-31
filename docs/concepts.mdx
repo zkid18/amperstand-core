@@ -137,7 +137,7 @@ The async endpoints (`/capture/async`, `/capture/html/async`) return immediately
 
 ## Feed registry
 
-Subscribed RSS/Atom feeds live in a server-side **feed registry** — a SQLite table with `feed_id`, `url`, `last_sync`, `etag`, `last_status`. The CLI's `feed add` writes to this registry via `POST /feeds/register`; the server's sync job reads from it on its own schedule.
+Subscribed RSS/Atom feeds live in a server-side **feed registry**. The CLI's `feed add` writes to it through `POST /feeds/register`, and the server's sync job reads from it on its own schedule. [Feeds](/api-reference/feeds) lists what each subscription records.
 
 Server-side state means all clients see the same subscription list. `amperstand feed list` on your laptop and `/feeds` in the Telegram bot show the same feeds.
 

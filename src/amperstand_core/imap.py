@@ -6,11 +6,12 @@ import imaplib
 import logging
 import threading
 import time
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable, Generator
 
-from amperstand_core.email_parser import extract_from_message, parse_raw_to_message
+from amperstand_core.email_parser import extract_from_message, parse_raw_to_message, sent_at
 from amperstand_core.mail_state import MailboxState, now_iso
 from amperstand_core.models import CapturedContent
 
@@ -27,6 +28,13 @@ SOCKET_TIMEOUT_S = 60
 RECONNECT_DELAY_S = 5
 MAX_RECONNECT_DELAY_S = 15 * 60
 MAX_TRIES_PER_MAIL = 5
+# A long pass (the first one, or a resync) records how far it got this often,
+# so a restart carries on from there.
+PROGRESS_EVERY = 20
+
+
+def _clock() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def check(config: dict) -> None:
@@ -93,6 +101,13 @@ class TryLater(Exception):
     same mail, however long it takes."""
 
 
+class TryMailLater(Exception):
+    """Raise from `on_email` when this mail could not be saved for a reason
+    that may pass, for example a timeout. The watcher goes on with the other
+    mail and tries this one again after a wait that grows to hours. It does
+    not count toward MAX_TRIES_PER_MAIL."""
+
+
 def _close(conn: imaplib.IMAP4_SSL | None) -> None:
     if conn is None:
         return
@@ -112,7 +127,9 @@ def fetch_unseen(
 
     Processes emails in batches with automatic reconnection on failure.
     If *email_filter* is provided, only emails where the callback returns True
-    are yielded. When *search_criterion* is None the SEARCH is built from
+    are yielded; the others stay unread. A yielded mail is marked as read when
+    the caller asks for the next one, so a caller that stops on an error
+    leaves it unread. When *search_criterion* is None the SEARCH is built from
     the per-account config (`since`, `search_criterion` keys) and falls
     back to plain UNSEEN.
     """
@@ -152,13 +169,13 @@ def fetch_unseen(
             raw = data[0][1]
             msg = parse_raw_to_message(raw)
             if email_filter and not email_filter(msg):
-                conn.store(uid, "+FLAGS", "\\Seen")
                 i += 1
                 continue
             content = extract_from_message(msg)
-            conn.store(uid, "+FLAGS", "\\Seen")
             processed.add(uid)
             yield (uid, content)
+            # The caller is back for more: it has dealt with this one.
+            conn.store(uid, "+FLAGS", "\\Seen")
             i += 1
             retries = 0  # reset on success
         except (imaplib.IMAP4.error, OSError, ConnectionError) as exc:
@@ -214,7 +231,8 @@ def watch(
     No error ends the loop: a dropped connection, a refused login or a DNS
     failure is recorded and retried, after 5 s at first and at most 15 minutes.
     A mail whose `on_email` raises is tried again on later looks, up to five
-    times; `TryLater` has no such limit.
+    times. `TryMailLater` waits longer between tries and has no limit;
+    `TryLater` stops the look and comes back to the same mail.
     """
     stop = stop or threading.Event()
     state = MailboxState.load(config, state_dir)
@@ -226,11 +244,15 @@ def watch(
         try:
             conn = _connect(config)
             validity = _uidvalidity(conn)
-            if validity != state.uidvalidity:
-                # A new mailbox, or one whose UIDs were reassigned: the old
-                # position means nothing there.
-                state.uidvalidity, state.last_uid, state.retry = validity, None, {}
+            if validity is not None and validity != state.uidvalidity:
+                known = state.uidvalidity
+                since = state.renumbered(validity)
                 done.clear()
+                if known is not None:
+                    logger.warning(
+                        "[%s] the server renumbered the mailbox (UIDVALIDITY %s, was %s); "
+                        "going back over mail since %s", state.account, validity, known,
+                        since or "its unread mail")
             while not stop.is_set():
                 _look(conn, config, state, done, on_email, email_filter)
                 delay = RECONNECT_DELAY_S
@@ -254,28 +276,50 @@ def _look(
     on_email: Callable[[CapturedContent], None],
     email_filter: Callable[[EmailMessage], bool] | None,
 ) -> None:
-    """One pass over whatever is new in the mailbox."""
+    """One pass over whatever is new in the mailbox, and the mail due for
+    another try."""
     conn.noop()  # lets the server tell us about new mail
     position = state.last_uid
     newest = max([*_uid_search(conn, "UID *"), position or 0])
     resync_since = state.requested_resync()
     if resync_since:
         logger.info("[%s] going back to %s", state.account, resync_since)
+        long_pass = f"resync {resync_since}"
         uids = _uid_search(conn, f'SINCE "{_imap_date(resync_since)}"')
     elif position is None:
         # First pass: only what the account's settings ask for (unread mail by
         # default), so that a new account doesn't bring in its whole history.
+        long_pass = "first"
         uids = _uid_search(conn, _build_search_criterion(config))
     else:
+        long_pass = None
         # `n:*` always includes the newest mail, even when it is older than n.
         uids = [u for u in _uid_search(conn, f"UID {position + 1}:*") if u > position]
 
-    for uid in sorted({*uids, *map(int, state.retry)} - done):
+    now = _clock()
+    candidates = set(uids)
+    if long_pass:
+        progress = state.pass_progress or {}
+        upto = progress.get("upto", 0) if progress.get("pass") == long_pass else 0
+        candidates = {u for u in candidates if u > upto}
+    todo = candidates | state.due(now)
+    if not resync_since:
+        todo -= state.not_due(now)  # a resync is asked for: everything gets its try
+
+    handled = 0
+    for uid in sorted(todo - done):
         _handle(conn, uid, state, on_email, email_filter)
         done.add(uid)
-        if position is not None and not resync_since:
+        if long_pass is None:
             state.last_uid = max(state.last_uid or 0, uid)
+        elif uid in candidates:  # in UID order, so everything below is handled too
+            state.pass_progress = {"pass": long_pass, "upto": uid}
+        handled += 1
+        if handled % PROGRESS_EVERY == 0:
+            state.last_check_at = now_iso()
+            state.save()
     state.last_uid = max([newest, *uids])
+    state.pass_progress = None
     done.clear()
     if resync_since:
         state.finish_resync()
@@ -294,29 +338,35 @@ def _handle(
     _, data = conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
     raw = next((part[1] for part in data or [] if isinstance(part, tuple)), None)
     if raw is None:
-        state.retry.pop(str(uid), None)  # deleted since the search
+        state.done_with(uid)  # deleted since the search
         return
+    sent = None
     try:
         msg = parse_raw_to_message(raw)
-        content = extract_from_message(msg)
-        state.saw_mail(content.captured_at)
+        sent = sent_at(msg)
+        state.saw_mail(sent)
+        # The filter goes first: converting the body is the costly part, and a
+        # mail that is not wanted must not fail on it.
         if email_filter and not email_filter(msg):
-            state.retry.pop(str(uid), None)
+            state.done_with(uid)
             return
-        on_email(content)
+        on_email(extract_from_message(msg))
     except TryLater:
         raise
-    except Exception as exc:  # noqa: BLE001 - keep going with the other mail
-        tries = state.retry.get(str(uid), 0) + 1
-        if tries >= MAX_TRIES_PER_MAIL:
-            state.retry.pop(str(uid), None)
-            state.gave_up += 1
-            logger.error("[%s] gave up on mail %d after %d tries: %s", state.account, uid, tries, exc)
-        else:
-            state.retry[str(uid)] = tries
-            logger.warning("[%s] mail %d not saved (try %d): %s", state.account, uid, tries, exc)
+    except TryMailLater as exc:
+        next_try = state.wait(uid, str(exc), sent, _clock())
+        logger.warning("[%s] mail %d not saved, trying again at %s: %s",
+                       state.account, uid, next_try.strftime("%Y-%m-%dT%H:%M:%SZ"), exc)
         return
-    state.retry.pop(str(uid), None)
+    except Exception as exc:  # noqa: BLE001 - keep going with the other mail
+        if state.failed(uid, str(exc), sent, MAX_TRIES_PER_MAIL):
+            logger.error("[%s] gave up on mail %d after %d tries: %s",
+                         state.account, uid, MAX_TRIES_PER_MAIL, exc)
+        else:
+            logger.warning("[%s] mail %d not saved (try %d): %s",
+                           state.account, uid, state.retry[str(uid)], exc)
+        return
+    state.done_with(uid, saved=True)
     state.last_saved_at = now_iso()
     conn.uid("STORE", str(uid), "+FLAGS", "(\\Seen)")
 

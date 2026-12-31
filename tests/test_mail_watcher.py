@@ -144,6 +144,14 @@ def test_a_mail_that_never_saves_is_given_up_and_counted(w: Watch) -> None:
     state = w.run(looks=8)
     assert len(w.box.fetched) == imap.MAX_TRIES_PER_MAIL
     assert state.retry == {} and state.gave_up == 1
+    assert list(state.gave_up_mail) == ["1"]
+    assert state.gave_up_mail["1"]["sent"] == "2025-12-01T09:00:00Z"
+    assert state.gave_up_mail["1"]["error"] == "no"
+    # A resync that saves it takes it off the list; the count stays.
+    w.on_email = lambda c: w.saved.append(c.title)
+    state.resync_path.write_text("2025-11-30")
+    state = w.run()
+    assert w.saved == ["bad"] and state.gave_up_mail == {} and state.gave_up == 1
 
 
 def test_a_long_pass_continues_after_a_lost_connection(w: Watch) -> None:
@@ -165,13 +173,18 @@ def test_a_long_pass_continues_after_a_lost_connection(w: Watch) -> None:
     assert w.box.fetched == [2, 3, 4, 5]
 
 
-def test_new_uidvalidity_starts_over(w: Watch) -> None:
+def test_new_uidvalidity_goes_back_over_mail_since_the_newest_seen(
+        w: Watch, caplog: pytest.LogCaptureFixture) -> None:
     w.box.add("one")
-    w.run()
+    assert w.run().requested_resync() is None  # the first contact is no renumbering
     w.box.validity = 8
-    w.box.add("two")
-    assert w.run().uidvalidity == 8
-    assert w.saved == ["one", "two"]
+    w.box.add("two", read=True)
+    state = w.run()
+    assert state.uidvalidity == 8 and state.requested_resync() is None
+    assert "renumbered the mailbox (UIDVALIDITY 8, was 7)" in caplog.text
+    assert 'SINCE "30-Nov-2025"' in w.box.searches
+    # Read mail is not lost; "one" comes again, and the saver knows it.
+    assert w.saved == ["one", "one", "two"]
 
 
 def test_resync_goes_back_to_a_date_once(w: Watch) -> None:
@@ -250,3 +263,143 @@ def test_an_outage_of_the_server_costs_no_mail(w: Watch) -> None:
     state = w.run(looks=13)
     assert w.saved == ["one", "two"]
     assert state.gave_up == 0 and state.retry == {}
+
+
+class Crash(BaseException):
+    """Stands for the process being killed mid-pass."""
+
+
+def test_the_filter_runs_before_the_body_is_converted(w: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    converted = []
+    real = imap.extract_from_message
+
+    def convert(msg):
+        converted.append(msg["subject"])
+        if msg["subject"] == "personal":
+            raise ValueError("cannot convert this HTML")
+        return real(msg)
+
+    monkeypatch.setattr(imap, "extract_from_message", convert)
+    w.box.add("personal")
+    w.box.add("news")
+    w.filter = lambda msg: msg["subject"] == "news"
+    state = w.run(looks=3)
+    assert converted == ["news"]
+    assert w.saved == ["news"]
+    assert w.box.fetched == [1, 2]
+    assert state.retry == {} and state.gave_up == 0
+    assert state.last_message_at == "2025-12-01T09:00:00Z"
+
+
+def test_a_failure_that_may_pass_waits_longer_each_time_and_is_not_given_up(
+        w: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [datetime(2026, 1, 5, 9, tzinfo=timezone.utc)]
+    monkeypatch.setattr(imap, "_clock", lambda: clock[0])
+    w.box.add("long newsletter")
+    w.box.add("short one")
+    failures = 9
+
+    def save(content) -> None:
+        nonlocal failures
+        if content.title == "long newsletter" and failures:
+            failures -= 1
+            raise imap.TryMailLater("http create failed: timed out")
+        w.saved.append(content.title)
+
+    w.on_email = save
+    gaps = []
+    state = w.run()
+    assert w.saved == ["short one"]  # the rest goes on
+    for _ in range(9):
+        tries = len(w.box.fetched)
+        w.run()  # before it is due: not fetched again
+        assert len(w.box.fetched) == tries
+        state = MailboxState.load(CONFIG, w.dir)
+        due = datetime.strptime(state.waiting["1"]["next_at"], "%Y-%m-%dT%H:%M:%SZ")
+        due = due.replace(tzinfo=timezone.utc)
+        gaps.append(int((due - clock[0]).total_seconds() // 60))
+        assert state.retry == {} and state.gave_up == 0
+        clock[0] = due
+        state = w.run()
+    assert gaps == [5, 10, 20, 40, 80, 160, 320, 360, 360]
+    assert w.saved == ["short one", "long newsletter"]
+    assert state.waiting == {} and state.retry == {} and state.gave_up == 0
+    assert w.box.seen == {1, 2}
+
+
+def test_a_resync_tries_waiting_mail_at_once(w: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    w.box.add("slow")
+    calls = []
+
+    def save(content) -> None:
+        calls.append(content.title)
+        if len(calls) == 1:
+            raise imap.TryMailLater("timed out")
+
+    w.on_email = save
+    state = w.run()
+    assert list(state.waiting) == ["1"]
+    state.resync_path.write_text("2025-11-30")
+    state = w.run()
+    assert calls == ["slow", "slow"] and state.waiting == {}
+
+
+def test_a_long_pass_keeps_its_progress_through_a_restart(w: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(imap, "PROGRESS_EVERY", 10)
+    for i in range(1, 36):
+        w.box.add(f"m{i}")
+    w.filter = lambda msg: int(msg["subject"][1:]) % 2 == 0  # odd ones are skipped, stay unread
+
+    def crash_at_26(content) -> None:
+        if content.title == "m26":
+            raise Crash()
+        w.saved.append(content.title)
+
+    w.on_email = crash_at_26
+    with pytest.raises(Crash):
+        w.run()
+    state = MailboxState.load(CONFIG, w.dir)
+    assert state.pass_progress == {"pass": "first", "upto": 20}
+    assert state.last_uid is None and state.last_check_at  # mail-status says it is working
+    w.box.fetched.clear()
+    w.on_email = lambda c: w.saved.append(c.title)
+    state = w.run()
+    # Skipped mail below the checkpoint is not looked at again; saved mail is read.
+    assert w.box.fetched == [21, 23, *range(25, 36)]
+    assert state.pass_progress is None and state.last_uid == 35
+
+
+def test_progress_of_another_pass_is_not_used(w: Watch) -> None:
+    w.box.add("one")
+    w.box.add("two")
+    state = MailboxState.load(CONFIG, w.dir)
+    state.pass_progress = {"pass": "resync 2025-01-01", "upto": 2}
+    state.save()
+    w.run()
+    assert w.saved == ["one", "two"]
+
+
+def test_regular_looks_save_their_position_as_they_go(w: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(imap, "PROGRESS_EVERY", 5)
+    w.box.add("start")
+    w.run()
+    for i in range(12):
+        w.box.add(f"m{i}")
+
+    def crash_at_m8(content) -> None:
+        if content.title == "m8":
+            raise Crash()
+
+    w.on_email = crash_at_m8
+    with pytest.raises(Crash):
+        w.run()
+    assert MailboxState.load(CONFIG, w.dir).last_uid == 6  # start + m0..m4, saved after 5
+
+
+def test_fetch_unseen_marks_mail_read_only_once_the_caller_is_done(w: Watch) -> None:
+    keep, skip = w.box.add("keep"), w.box.add("skip")
+    mails = imap.fetch_unseen(CONFIG, email_filter=lambda msg: msg["subject"] == "keep")
+    uid, content = next(mails)
+    assert content.title == "keep" and w.box.seen == set()
+    assert list(mails) == []
+    assert w.box.seen == {keep}  # and the skipped one stays unread
