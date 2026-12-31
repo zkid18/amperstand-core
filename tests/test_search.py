@@ -382,6 +382,33 @@ def test_filters_narrow_by_date_author_and_type(posts: SearchIndex) -> None:
     assert ids(type="video") == set()
 
 
+def test_author_words_match_from_the_start_of_a_word(index: SearchIndex) -> None:
+    from types import SimpleNamespace
+
+    def add(doc_id: str, author: str, sender: str) -> None:
+        meta = SimpleNamespace(id=doc_id, title="T", content_type="newsletter", source=None,
+                               captured_at=None, extra={"author": author, "sender_email": sender})
+        index.upsert_doc_sections(doc_id, [Section(None, 0, [], "weekly pricing notes")],
+                                  DocInfo.from_doc(meta, "weekly pricing notes"))
+
+    add("joanne", "Joanne Smith", "jo@news.example")
+    add("ann", "Ann Lee", "")
+    add("a7", "Team A7", "")
+    add("a70", "Team A70", "")
+
+    def ids(author: str) -> set[str]:
+        hits = index.search("pricing", mode="any", filters=SearchFilters.build(author=author))
+        return {h.doc_id for h in hits}
+
+    assert ids("ann") == {"ann"}
+    assert ids("jo") == {"joanne"}
+    assert ids("SMI") == {"joanne"}
+    assert ids("jo@news.example") == {"joanne"}
+    assert ids("news") == {"joanne"}
+    assert ids("a7") == {"a7", "a70"}
+    assert ids("team a70") == {"a70"}
+
+
 def test_one_per_doc_keeps_the_best_section_and_counts_the_rest(posts: SearchIndex) -> None:
     hits = posts.search("shrink", mode="any", one_per_doc=True)
     assert [(h.doc_id, h.matches) for h in hits] == [("old", 2)]

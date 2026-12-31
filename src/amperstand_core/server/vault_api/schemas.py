@@ -90,8 +90,8 @@ class SearchOptions(BaseModel):
     )
     author: str | list[str] | None = Field(
         default=None,
-        description="Author name, part of one, or sender address. Case and accents don't matter. "
-        "A list matches any of its names.",
+        description="Author name or sender address. Each word matches the start of a word "
+        "('ann' finds Ann, not Joanne). Case and accents don't matter. A list matches any of its names.",
     )
     type: str | list[str] | None = Field(
         default=None, description="Doc type, e.g. newsletter, article, video. A list matches any."

@@ -20,7 +20,7 @@ Three endpoints. Same input shape; different cost/quality trade-offs.
 | `offset` | int 0–500 | `0` | Results to skip, for the next page |
 | `since` | date or ISO date-time | (all) | Only docs captured on or after it |
 | `until` | date or ISO date-time | (all) | Only docs captured up to it; a date includes that whole day |
-| `author` | string or list | (all) | Author name, part of one, or sender address. Case and accents don't matter; a list matches any |
+| `author` | string or list | (all) | Author name or sender address. Each word matches the start of a word, so `ann` finds Ann but not Joanne. Case and accents don't matter; a list matches any |
 | `type` | string or list | (all) | Doc type: `newsletter`, `article`, `video`, ... |
 | `group_by` | `section` \| `doc` | `section` | `doc` gives one result per doc: its best section |
 | `prefer_recent` | bool | `false` | Newer docs move up among the best matches |
