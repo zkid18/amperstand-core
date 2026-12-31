@@ -35,6 +35,10 @@ TRANSCRIPT_LANGS = ["en", "ru", "es", "pt", "fr", "de"]
 # proxy.py). One of the two is required when running on a cloud-provider IP
 # that YouTube blocks. Format: http://user:pass@host:port (also supports
 # socks5:// when httpx[socks] is installed).
+#
+# The audio fallback downloads whole audio tracks, tens of MB per video. It
+# uses this proxy only: a residential proxy set for articles and transcripts
+# bills by the GB, and shouldn't carry that traffic unless it's asked to.
 PROXY_ENV = "AMPERSTAND_YOUTUBE_PROXY"
 
 
@@ -58,6 +62,11 @@ class YouTubeTranscriptUnavailable(ValueError):
 def _proxy_url() -> str | None:
     raw = os.environ.get(PROXY_ENV, "").strip()
     return raw or get_proxy()
+
+
+def _audio_proxy_url() -> str | None:
+    """The proxy for audio downloads: AMPERSTAND_YOUTUBE_PROXY or none."""
+    return os.environ.get(PROXY_ENV, "").strip() or None
 
 
 def extract_youtube(url: str) -> CapturedContent:
@@ -88,7 +97,7 @@ def extract_youtube(url: str) -> CapturedContent:
 
         if youtube_audio_fallback_enabled():
             try:
-                fallback = transcribe_youtube(url, proxy=_proxy_url())
+                fallback = transcribe_youtube(url, proxy=_audio_proxy_url())
                 transcript = fallback.text
                 transcript_lang = "audio"
                 logger.info(
