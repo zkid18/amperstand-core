@@ -93,11 +93,7 @@ curl -X POST http://localhost:8765/vault/search/semantic \
 
 Embeddings are generated at capture time via OpenAI (`text-embedding-3-small`, 1536d → stored as 512d). The server reads `OPENAI_API_KEY` from its env — without it, this endpoint returns `503: semantic search disabled`. See [Configuration](/configuration) for the full env-var reference and [Embedding setup](/quickstart#3-set-up-embeddings) for the install flow.
 
-To backfill embeddings on docs captured before `OPENAI_API_KEY` was set:
-
-```bash
-amperstand-admin vec_rebuild
-```
+Docs without vectors, or whose sections differ from the ones embedded, get them from `amperstand-admin vec-rebuild`; see [Admin CLI](/admin-cli).
 
 ## POST /vault/search/hybrid
 

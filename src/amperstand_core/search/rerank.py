@@ -269,13 +269,15 @@ def section_body_lookup(store: Any) -> BodyLookup:
     MarkdownStore, for the passages a reranker scores.
 
     Candidates often share a source doc, so each doc is parsed once per
-    lookup. A missing doc or section reads as "", which the reranker
-    replaces with the candidate's snippet.
+    lookup. A missing doc reads as "", which the reranker replaces with the
+    candidate's snippet. A section path the doc no longer has reads as the
+    whole doc's text: a vector embedded before the parser changed can carry
+    a path the current parse doesn't produce.
     """
     from amperstand_core.search.parser import parse_sections
     from amperstand_core.store.errors import NotFound
 
-    doc_cache: dict[str, dict[tuple, str]] = {}
+    doc_cache: dict[str, dict[tuple | None, str]] = {}
 
     def lookup(c: SearchResult) -> str:
         section_map = doc_cache.get(c.doc_id)
@@ -289,8 +291,10 @@ def section_body_lookup(store: Any) -> BodyLookup:
             # Without link targets: a passage is cut to max_chars, which one
             # tracking link could fill on its own.
             section_map = {tuple(s.path): searchable_text(s.body).strip() for s in sections}
+            section_map[None] = "\n\n".join(filter(None, section_map.values()))
             doc_cache[c.doc_id] = section_map
-        return section_map.get(tuple(c.section_path), "")
+        path = tuple(c.section_path)
+        return section_map[path] if path in section_map else section_map.get(None, "")
 
     return lookup
 

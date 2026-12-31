@@ -18,6 +18,7 @@ from amperstand_core.search.rerank import (
     build_reranker_from_env,
     rerank_config_from_env,
     rerank_with_llm,
+    section_body_lookup,
 )
 
 
@@ -144,6 +145,31 @@ def test_rerank_cache_does_not_keep_a_failure() -> None:
     assert not cache.rerank(rr, "q", _cands(), _lookup).applied
     assert not cache.rerank(rr, "q", _cands(), _lookup).applied
     assert len(seen) == 2
+
+
+def test_body_lookup_reads_a_stale_section_path_as_the_whole_doc() -> None:
+    from types import SimpleNamespace
+
+    from amperstand_core.store.errors import NotFound
+
+    doc = SimpleNamespace(body="## Pricing\n\nusage pricing wins\n\n## Teams\n\nteams shrink\n",
+                          meta=SimpleNamespace(title="Predictions"))
+
+    class Store:
+        def get(self, doc_id: str):
+            if doc_id != "d":
+                raise NotFound(doc_id)
+            return doc
+
+    lookup = section_body_lookup(Store())
+
+    def hit(doc_id: str, *path: str) -> SearchResult:
+        return SearchResult(doc_id, None, list(path), "", 0.0)
+
+    assert lookup(hit("d", "Predictions", "Teams")) == "teams shrink"
+    whole = lookup(hit("d", "Predictions", "author: Cleo"))
+    assert "usage pricing wins" in whole and "teams shrink" in whole
+    assert lookup(hit("gone", "x")) == ""
 
 
 def test_soft_failure_returns_fused_order_and_flags_it() -> None:
