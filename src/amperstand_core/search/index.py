@@ -98,13 +98,20 @@ class SearchIndex:
                 existing = conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()
-                if existing is not None and int(existing[0]) != SCHEMA_VERSION:
+                emptied = existing is not None and int(existing[0]) != SCHEMA_VERSION
+                if emptied:
                     for table in _TABLES:
                         conn.execute(f"DROP TABLE IF EXISTS {table}")
                     existing = None
                 for statement in _INIT_SQL.split(";"):
                     if statement.strip():
                         conn.execute(statement)
+                if emptied:
+                    # A doc saved before the refill runs makes the index
+                    # non-empty; this says it still needs every other doc.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES('needs_refill', '1')"
+                    )
                 if existing is None:
                     conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
@@ -327,6 +334,17 @@ class SearchIndex:
     def is_empty(self) -> bool:
         row = self._conn.execute("SELECT COUNT(*) FROM doc_sections").fetchone()
         return (row[0] if row else 0) == 0
+
+    def needs_refill(self) -> bool:
+        """True from emptying an index of another version until a full
+        refill finishes."""
+        return self._conn.execute(
+            "SELECT 1 FROM meta WHERE key='needs_refill'"
+        ).fetchone() is not None
+
+    def mark_refilled(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM meta WHERE key='needs_refill'")
 
     def schema_version(self) -> int:
         row = self._conn.execute(

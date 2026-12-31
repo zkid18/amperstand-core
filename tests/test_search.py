@@ -472,6 +472,34 @@ def test_an_index_from_the_previous_version_is_emptied_for_a_rebuild(tmp_path: P
     assert index.search("text", mode="keyword")[0].doc_id == "d"
 
 
+def test_a_doc_saved_before_the_refill_does_not_stop_it(tmp_path: Path) -> None:
+    """After an upgrade empties the index, the vault watcher can save one doc
+    before the server's first request. The index is then not empty, but the
+    server must still refill every other doc."""
+    import sqlite3
+
+    store = MarkdownStore(tmp_path / "vault")
+    for n in range(3):
+        store.create(f"# Post {n}\n\npricing note {n}\n", {"title": f"Post {n}"})
+    path = tmp_path / "search.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '1');
+        CREATE VIRTUAL TABLE sections USING fts5(doc_id UNINDEXED, section_path UNINDEXED,
+            section_title, section_body, content_hash UNINDEXED);
+        CREATE TABLE doc_sections (doc_id TEXT NOT NULL, rowid INTEGER NOT NULL);
+    """)
+    conn.close()
+
+    watcher = SearchIndex(path)
+    watcher.upsert_doc_sections("saved-meanwhile", [Section(None, 0, [], "pricing")])
+    server = SearchIndexer(store, SearchIndex(path))
+    assert server.bootstrap() == 3
+    assert len(watcher.search("pricing", mode="any", one_per_doc=True)) == 4
+    assert server.bootstrap() == 0  # refilled once; the next start is a no-op
+
+
 def test_an_old_index_opened_twice_at_once_is_emptied_once(tmp_path: Path) -> None:
     """The server and the vault watcher open the old index together. The
     second must not empty it again while the first refills it."""
