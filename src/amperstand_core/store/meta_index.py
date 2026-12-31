@@ -148,6 +148,13 @@ class MetaIndex:
     def count(self) -> int:
         return self._conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
 
+    def newest_by_type(self) -> list[tuple[str | None, int, str]]:
+        """(type, number of docs, newest captured_at) for every doc type."""
+        return self._conn.execute(
+            "SELECT content_type, COUNT(*), MAX(captured_at) FROM docs "
+            "GROUP BY content_type ORDER BY COUNT(*) DESC"
+        ).fetchall()
+
     def list_rows(
         self,
         *,
