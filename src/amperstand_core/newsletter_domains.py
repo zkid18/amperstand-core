@@ -43,6 +43,8 @@ class DomainLists:
     newsletter_domains: frozenset[str]
     promo_domains: frozenset[str]
     notification_domains: frozenset[str] = frozenset()
+    # The user file's newsletter_domains: kept whatever else the mail looks like.
+    own_newsletter_domains: frozenset[str] = frozenset()
     sources: dict[str, str] = field(default_factory=dict)
     bundled_path: Path = field(default_factory=lambda: BUNDLED_YAML)
     user_path: Path | None = None
@@ -69,7 +71,9 @@ def _normalize(values) -> list[str]:
     if not isinstance(values, list):
         logger.warning("newsletter_domains: expected list, got %r", type(values))
         return []
-    return [str(v).strip().lower() for v in values if str(v).strip()]
+    # `.example.com` and `@example.com` mean the same as `example.com`.
+    cleaned = (str(v).strip().lower().lstrip(".@") for v in values)
+    return [d for d in cleaned if d]
 
 
 @lru_cache(maxsize=1)
@@ -115,6 +119,7 @@ def load_domains() -> DomainLists:
         newsletter_domains=frozenset(newsletters),
         promo_domains=frozenset(promos),
         notification_domains=frozenset(notifications),
+        own_newsletter_domains=frozenset(wanted),
         sources=sources,
         bundled_path=BUNDLED_YAML,
         user_path=user_path if user_path.exists() else None,

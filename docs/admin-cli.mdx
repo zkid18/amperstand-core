@@ -142,6 +142,17 @@ sudo systemctl restart amperstand-email-watch
 
 Run `mail-add` again with the same address to change its password. Accounts live in `~amperstand/.amperstand/config.json`, readable only by the service user. The watcher itself is `amperstand-admin mail-watch`, run by `amperstand-email-watch.service`.
 
+### `mail-allow` — senders whose mail is always saved
+
+```bash
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-allow news@letters.example  # one address
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-allow @letters.example      # a whole domain
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-allow                       # list them
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-allow --remove news@letters.example
+```
+
+Where entries rank among the filter's rules is under `classifier` below; on a notification domain only an address counts, and the list marks such entries. Changes apply to the next mail, without a restart. The list lives in `~amperstand/.amperstand/state.json`.
+
 ### `mail-status` — is every mailbox still delivering?
 
 ```bash
@@ -185,13 +196,29 @@ amperstand-admin classifier diff             # per-example holdout disagreements
 amperstand-admin classifier domains          # effective allowlist/blocklist (bundled + user override)
 ```
 
-What the filter does with a mail, in order: notifications and invites are skipped (GitHub, Meetup, calendar files and the like), then promo domains and `noreply@`; mail from newsletter platforms is kept; other mailing lists go to the classifier; everything else is skipped. Each skip is one line in `journalctl -u amperstand-email-watch`, with the sender and the reason.
+What the filter does with a mail, first match wins:
 
-To change it, put domains in `/var/lib/amperstand/vault/.classifier/newsletter_domains.yaml` and restart the watcher:
+1. An address on the allowlist (`mail-allow`), or a domain under `newsletter_domains` in your own file: saved.
+2. A notification domain (GitHub, Meetup, Luma and the like): skipped.
+3. An `@domain` on the allowlist: saved.
+4. A GitHub, GitLab or Jira notification header, a calendar invite (`text/calendar; method=REQUEST`), a promo domain, or a `noreply@` or `no-reply@` sender: skipped.
+5. A newsletter platform (Substack, Beehiiv and the like): saved.
+6. Any other mailing list (`List-Id`): the classifier decides.
+7. Anything else: skipped.
+
+A listed domain matches the From or the Return-Path address, subdomains included. Each skip is one line in `journalctl -u amperstand-email-watch`, with the sender and the rule:
+
+```
+[personal] skipped mail from info@meetup.com: notification domain meetup.com (from)
+[personal] skipped mail from news@letters.example: classifier, keep probability 0.46
+```
+
+To add domains, put them in `$AMPERSTAND_DATA_DIR/.classifier/newsletter_domains.yaml` and restart the watcher. They add to the bundled lists; `classifier domains` shows the result.
 
 ```yaml
-notification_domains: [events.example]   # never save
-newsletter_domains: [letters.example]    # always save
+newsletter_domains: [letters.example]    # rule 1
+notification_domains: [events.example]   # rule 2
+promo_domains: [shop.example]            # rule 4
 ```
 
 Used to evolve the IMAP newsletter classifier from your delete-feedback. See `src/amperstand_core/newsletter_classifier.py` for the model details. Read-only operations (`diff`, `domains`) are safe to run any time.

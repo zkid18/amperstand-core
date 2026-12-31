@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 import threading
 from datetime import date, timezone
@@ -20,7 +21,9 @@ from amperstand_core.backend import BackendError, HTTPBackend, VaultBackend
 from amperstand_core.mail_accounts import MailSettings
 from amperstand_core.mail_state import health, read_all, state_dir
 from amperstand_core.models import CapturedContent
-from amperstand_core.newsletter_filter import get_sender_email, notification_reason, verdict
+from amperstand_core.newsletter_domains import load_domains
+from amperstand_core.newsletter_domains import reload as reload_domains
+from amperstand_core.newsletter_filter import get_sender_email, verdict
 from amperstand_core.server.admin_cli.config import AdminConfig
 
 logger = logging.getLogger("amperstand.mail")
@@ -71,12 +74,7 @@ def chooser(settings: MailSettings, account: str):
 
     def wanted(msg: EmailMessage) -> bool:
         sender = get_sender_email(msg)
-        # Not even from the allowlist: an early version of the CLI put every
-        # sender on it that got through once.
-        reason = notification_reason(msg)
-        keep = reason is None and settings.always_saved(sender)
-        if reason is None and not keep:
-            keep, reason = verdict(msg)
+        keep, reason = verdict(msg, allowed=settings.allowlist_entry(sender))
         if not keep:
             logger.info("[%s] skipped mail from %s: %s", account, sender, reason)
         return keep
@@ -140,6 +138,40 @@ def run_remove(email: str) -> None:
         typer.echo(f"error: no account {email}", err=True)
         raise typer.Exit(code=1)
     typer.echo(f"{email}: removed. Restart amperstand-email-watch to stop watching it.")
+
+
+def run_allow(cfg: AdminConfig, senders: list[str], *, remove: bool) -> None:
+    settings = MailSettings()
+    for sender in senders:
+        sender = sender.strip().lower()
+        if "@" not in sender or sender.endswith("@"):
+            typer.echo(f"error: {sender!r} is neither an address nor an @domain", err=True)
+            raise typer.Exit(code=2)
+    for sender in senders:
+        sender = sender.strip().lower()
+        if remove:
+            done = settings.disallow(sender)
+            typer.echo(f"{sender}: {'removed' if done else 'was not on the allowlist'}")
+        else:
+            done = settings.allow(sender)
+            typer.echo(f"{sender}: {'added' if done else 'already on the allowlist'}")
+    if senders:
+        return
+    os.environ["AMPERSTAND_DATA_DIR"] = str(cfg.data_dir)  # for the user's own lists
+    reload_domains()
+    notifications = load_domains().notification_domains
+    allowed = settings.allowed_senders()
+    if not allowed:
+        typer.echo("The allowlist is empty.")
+    for entry in allowed:
+        domain = entry.partition("@")[2]
+        listed = next((d for d in notifications if domain == d or domain.endswith(f".{d}")), None)
+        if listed is None:
+            typer.echo(entry)
+        elif entry.startswith("@"):
+            typer.echo(f"{entry}  (notification domain {listed}: has no effect)")
+        else:
+            typer.echo(f"{entry}  (notification domain {listed}: its mail is saved)")
 
 
 def run_status(cfg: AdminConfig) -> None:
