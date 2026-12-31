@@ -116,7 +116,8 @@ curl -X POST -H "Authorization: Bearer $AMPERSTAND_API_KEY" \
 ## Worker behavior
 
 - Single worker per server process; `claim_next` is atomic via a write lock + status guard
-- Per-job timeout: 120s default (configurable). Hitting it marks the job `failed` with `error: "timeout"`.
-- Retries: a failed attempt is requeued with exponential backoff, 1 min doubling to a 1 h cap, until the job has used `AMPERSTAND_CAPTURE_MAX_ATTEMPTS` attempts (default 3); then it is `failed`. An extractor error marked permanent (for example a post that no longer exists) fails on the first attempt.
+- Per-job timeout: 90 s by default (`AMPERSTAND_CAPTURE_JOB_TIMEOUT_S`). A job that runs over counts as a failed attempt.
+- Retries: a failed attempt is requeued with exponential backoff, 1 min doubling to a 1 h cap, until the job has used `AMPERSTAND_CAPTURE_MAX_ATTEMPTS` attempts (default 3); then it is `failed`. After a bot check the wait is at least 30 min, since the next attempt uses the same routes. An error that a retry would only repeat fails on the first attempt: a post that no longer exists, a "page not found" page, or HTML sent to `/capture/html` that holds a bot check or no article.
+- A synchronous `/capture` that ran out of its time budget is queued to run at once with every route, and that partial attempt isn't counted.
 
 The job rows are never auto-deleted — they're a useful audit log. If the table gets large, `amperstand-admin jobs prune --older-than 30d`.

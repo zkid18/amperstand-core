@@ -7,9 +7,9 @@ The feed registry is a SQLite table of subscriptions. The server polls them on a
 
 ## How entries are saved
 
-`POST /feeds/sync` and `POST /feeds/ingest` capture each entry from its page, with the same extractors as `POST /capture`. An entry whose URL is already a doc's `source` is skipped, so each post is saved once. An entry that can't be saved is tried again at the next sync.
+`POST /feeds/sync` and `POST /feeds/ingest` capture each entry from its page, with the same extractors as `POST /capture`. An entry whose URL is already a doc's `source` is skipped, so each post is saved once. An entry that can't be saved is tried again at the next sync, unless its page couldn't be read: such a page waits 2 h before it is fetched again, then twice as long after each failure, up to a week.
 
-When an article's page can't be read and the feed carries the whole post (150 words or more), the entry is saved from the feed's text with `captured_from: feed` in its frontmatter. Every sync after that tries the page again while the entry is in the feed. Once the page can be read, its text replaces the feed's text in the same doc, which keeps its ID, date and tags and gets `captured_from: page`. YouTube and LinkedIn entries are never saved from the feed's text.
+When an article's page can't be read and the feed carries the whole post (150 words or more), the entry is saved from the feed's text with `captured_from: feed` in its frontmatter. The page is tried again after the same wait while the entry is in the feed. Once the page can be read, its text replaces the feed's text in the same doc, which keeps its ID, date and tags and gets `captured_from: page`. YouTube and LinkedIn entries are never saved from the feed's text.
 
 ## POST /feeds/preview
 

@@ -25,8 +25,9 @@ The server reads its configuration from environment variables (typically via `/e
 | Variable | Default | What |
 | --- | --- | --- |
 | `AMPERSTAND_CAPTURE_WORKERS` | `1` | Concurrent async-capture workers |
-| `AMPERSTAND_CAPTURE_JOB_TIMEOUT_S` | `120` | Per-job extraction timeout |
-| `AMPERSTAND_CAPTURE_MAX_ATTEMPTS` | `3` | Attempts per capture before the job is `failed`; retries back off from 1 min to 1 h, and wait at least 30 min after a bot check |
+| `AMPERSTAND_CAPTURE_JOB_TIMEOUT_S` | `90` | Per-job extraction timeout |
+| `AMPERSTAND_CAPTURE_MAX_ATTEMPTS` | `3` | Attempts per capture before the job is `failed`; see [Jobs](/api-reference/jobs#worker-behavior) for the waits between them |
+| `AMPERSTAND_CAPTURE_SYNC_BUDGET_S` | `20` | Seconds `POST /capture` spends fetching an article before it hands the remaining routes to the retry queue; see [Capture](/api-reference/capture#errors) |
 | `AMPERSTAND_CHAT_MODEL` | `gpt-4o-mini` | Model used by the chat API (`POST /chat`) |
 | `AMPERSTAND_RERANK_*` | `openai`, `gpt-4o-mini` | Rerank provider, model and limits; see [Rerank providers](/rerank) |
 
@@ -71,10 +72,9 @@ Some sites block cloud servers: YouTube, X, LinkedIn and many sites behind Cloud
 
 | Variable | What |
 | --- | --- |
-| `AMPERSTAND_HTTP_PROXY` | Proxy URL (`http://user:pass@host:port`). Articles use it when the direct fetch is blocked or comes back as a bot check; the headless browser and YouTube always use it |
-| `AMPERSTAND_YOUTUBE_PROXY` | A different proxy for YouTube only |
-
-`AMPERSTAND_PROXY_URL`, the name this page used to give, works too.
+| `AMPERSTAND_HTTP_PROXY` | Proxy URL (`http://user:pass@host:port`). An article goes through it when the direct fetch fails or returns a short page, a blank page, a missing page or a bot check. The headless browser and YouTube transcripts always use it |
+| `AMPERSTAND_YOUTUBE_PROXY` | Proxy for YouTube in place of `AMPERSTAND_HTTP_PROXY`. Audio downloads for the Whisper fallback go through this proxy only, and go direct when it isn't set. Articles use it when `AMPERSTAND_HTTP_PROXY` isn't set |
+| `AMPERSTAND_PROXY_URL` | Alias of `AMPERSTAND_HTTP_PROXY`, read only when neither variable above is set |
 
 ## API surface + admin behavior
 
