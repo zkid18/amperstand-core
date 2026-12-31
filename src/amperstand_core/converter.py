@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import timezone
 from pathlib import Path
 
 import yaml
@@ -12,11 +13,14 @@ from amperstand_core.models import CapturedContent
 
 def to_markdown(content: CapturedContent) -> str:
     """Render a CapturedContent object as a full markdown document with frontmatter."""
+    captured = content.captured_at
+    if captured.tzinfo is not None:
+        captured = captured.astimezone(timezone.utc)
     frontmatter = {
         "title": content.title,
         "source": content.url,
         "type": content.content_type.value,
-        "captured": content.captured_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "captured": captured.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tags": content.tags,
     }
     if content.author:

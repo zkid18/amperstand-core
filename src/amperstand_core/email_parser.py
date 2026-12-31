@@ -148,6 +148,50 @@ def _get_plain_body(msg: EmailMessage) -> str | None:
     return None
 
 
+_ZERO = r"\s*0(?![.\d])"
+# Each of these hides an element and everything in it.
+_HIDDEN_STYLE = re.compile(
+    rf"display:\s*none|visibility:\s*hidden|opacity:{_ZERO}|max-height:{_ZERO}",
+    re.IGNORECASE,
+)
+# `overflow: hidden` alone hides nothing: layouts use it for rounded corners.
+# It hides what it clips only in a box of no height or width.
+_CLIPS = re.compile(r"overflow:\s*hidden", re.IGNORECASE)
+_ZERO_BOX = re.compile(rf"(?<![-\w])(?:height|width|max-width):{_ZERO}", re.IGNORECASE)
+# MJML and other builders put `font-size: 0` on the cells around columns,
+# pictures and buttons, and set the size again inside. Only text left at
+# size 0 is hidden.
+_ZERO_FONT = re.compile(rf"(?<![-\w])font-size:{_ZERO}", re.IGNORECASE)
+_SETS_FONT = re.compile(r"(?<![-\w])font(?:-size)?:", re.IGNORECASE)
+_PREVIEW_WORDS = 60
+# Characters newsletters pad previews with, which a reader never sees.
+_INVISIBLE = re.compile(r"[\u00ad\u034f\u180e\u200b-\u200f\u2060-\u2064\ufeff]")
+_LINK_TARGET = re.compile(r"\]\([^)]*\)")
+
+
+def _count_words(text: str) -> int:
+    """Words a reader sees: without link and image addresses, which are most
+    of a footer, and without invisible padding."""
+    return len(_LINK_TARGET.sub("]", _INVISIBLE.sub("", text)).split())
+
+
+def _is_hidden(tag) -> bool:
+    style = tag.get("style", "")
+    if _HIDDEN_STYLE.search(style):
+        return True
+    if _CLIPS.search(style) and _ZERO_BOX.search(style):
+        return True
+    if not _ZERO_FONT.search(style):
+        return False
+    # Text at size 0, unless something inside is shown at a size of its own.
+    # The word limit keeps an article whose sizes come from a stylesheet.
+    return (
+        tag.find("img") is None
+        and tag.find(style=_SETS_FONT) is None
+        and _count_words(tag.get_text(" ")) <= _PREVIEW_WORDS
+    )
+
+
 def _html_to_clean_markdown(html: str) -> str:
     """Convert newsletter HTML to clean markdown, stripping email cruft."""
     soup = BeautifulSoup(html, "html.parser")
@@ -156,11 +200,25 @@ def _html_to_clean_markdown(html: str) -> str:
     for tag in soup.find_all(["style", "script", "noscript", "head"]):
         tag.decompose()
 
+    # Remove tracking pixels (1x1 images) first: a hidden preview that holds
+    # one is still hidden.
+    for img in soup.find_all("img"):
+        attrs = img.attrs
+        if not attrs:
+            continue
+        if attrs.get("width") in ("1", "0") or attrs.get("height") in ("1", "0"):
+            img.decompose()
+            continue
+        src = attrs.get("src", "")
+        if any(k in src.lower() for k in ("track", "beacon", "pixel", "open.", "spacer")):
+            img.decompose()
+
     # Remove hidden preheader/preview text (Ghost, Substack, Mailchimp)
     for tag in soup.find_all(attrs={"class": re.compile(r"preheader|preview-text")}):
         tag.decompose()
-    for tag in soup.find_all(style=re.compile(r"display:\s*none|max-height:\s*0|overflow:\s*hidden")):
-        tag.decompose()
+    for tag in soup.find_all(style=True):
+        if not tag.decomposed and _is_hidden(tag):
+            tag.decompose()
 
     # Remove email header chrome (Ghost: site logo, title, byline, feature image)
     # Use class_ for exact CSS class matching (avoids "header" matching "header-anchor-post")
@@ -179,18 +237,6 @@ def _html_to_clean_markdown(html: str) -> str:
                 "subscription-widget-wrap", "footer"]:
         for tag in soup.find_all(class_=cls):
             tag.decompose()
-
-    # Remove tracking pixels (1x1 images)
-    for img in soup.find_all("img"):
-        attrs = img.attrs
-        if not attrs:
-            continue
-        if attrs.get("width") in ("1", "0") or attrs.get("height") in ("1", "0"):
-            img.decompose()
-            continue
-        src = attrs.get("src", "")
-        if any(k in src.lower() for k in ("track", "beacon", "pixel", "open.", "spacer")):
-            img.decompose()
 
     # Identify data tables — those with <thead> or <th> as direct children,
     # not inherited from nested tables inside layout wrappers.
@@ -242,10 +288,17 @@ def _html_to_clean_markdown(html: str) -> str:
 def _clean_markdown(md: str) -> str:
     """Clean up converted markdown — remove email footer cruft."""
     lines = md.split("\n")
+    # Count once: the footer test below looks at the words before and after
+    # each footer line, and a digest can have one such line per item.
+    words = [_count_words(line) for line in lines]
+    kinds = [_footer_kind(line, n) for line, n in zip(lines, words)]
+    signs_below = _footer_below(lines, words, kinds)
+    after = sum(words)  # words below the current line
+    kept = 0  # words kept so far
     cleaned = []
-    skip_from_here = False
 
-    for line in lines:
+    for i, line in enumerate(lines):
+        after -= words[i]
         lower = line.lower().strip()
 
         # These links are commonly placed in the preheader, before the actual
@@ -259,24 +312,13 @@ def _clean_markdown(md: str) -> str:
         if "forwarded this newsletter" in lower or "forwarded this email" in lower:
             continue
 
-        # Stop at common email footer markers
-        if any(marker in lower for marker in [
-            "unsubscribe",
-            "update your preferences",
-            "manage your subscription",
-            "email preferences",
-            "you are receiving this",
-            "this email was sent",
-            "to stop receiving",
-            "if you no longer wish",
-        ]):
-            skip_from_here = True
-            continue
-
-        if skip_from_here:
-            continue
+        if kinds[i]:
+            if _footer_starts(kinds[i], kept, after, signs_below[i]):
+                break
+            continue  # above or inside the text: drop the line, keep the rest
 
         cleaned.append(line)
+        kept += words[i]
 
     result = "\n".join(cleaned)
     # Collapse multiple blank lines
@@ -290,20 +332,77 @@ def _clean_markdown(md: str) -> str:
     return "\n".join(lines_out).strip()
 
 
-_ADDRESS_RE = re.compile(r"\d+\s+\w+.*(road|street|st|ave|blvd|suite|ste|po box)", re.IGNORECASE)
+# Phrases only a footer uses.
+_FOOTER_PHRASES = (
+    "update your preferences",
+    "manage your subscription",
+    "email preferences",
+    "you are receiving this",
+    "this email was sent",
+    "to stop receiving",
+    "if you no longer wish",
+)
+_FOOTER_LINE_WORDS = 40
+# The lines a footer has: phrases, links, an address, a copyright. A digest
+# repeats such a line for every item, so many of them below are not the end.
+_FOOTER_SIGNS = 5
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
+_PHRASE, _MENTION = "phrase", "mention"
+
+
+def _footer_kind(line: str, words: int) -> str | None:
+    """`_PHRASE` for a line with a footer phrase, `_MENTION` for one that
+    only mentions unsubscribing, None for the rest. Long lines and headings
+    belong to the article."""
+    lower = line.lower()
+    if words > _FOOTER_LINE_WORDS or _HEADING.match(lower):
+        return None
+    if any(p in _LINK_TARGET.sub("]", lower) for p in _FOOTER_PHRASES):
+        return _PHRASE
+    if "unsubscribe" in lower or any(p in lower for p in _FOOTER_PHRASES):
+        return _MENTION
+    return None
+
+
+def _footer_below(lines: list[str], words: list[int], kinds: list[str | None]) -> list[int]:
+    """For each line: how many footer lines, postal addresses and copyright
+    lines are below it. Addresses and copyrights are short lines."""
+    below = [0] * len(lines)
+    seen = 0
+    for i in range(len(lines) - 1, -1, -1):
+        below[i] = seen
+        if kinds[i] is not None or (
+            words[i] <= _FOOTER_LINE_WORDS and _is_address_or_copyright(lines[i].strip())
+        ):
+            seen += 1
+    return below
+
+
+def _footer_starts(kind: str, before: int, after: int, signs_below: int) -> bool:
+    """Does the footer start at this line, or is the article still going?"""
+    if after * 4 <= before or (after <= 150 and after <= before):
+        return True  # what follows is short next to the article
+    # A footer phrase past the middle, with the rest of a footer below: what
+    # follows is promotion and legal text, not the article.
+    return kind == _PHRASE and before >= after and 0 < signs_below <= _FOOTER_SIGNS
+
+
+_ADDRESS_RE = re.compile(
+    r"\d+\s+\w+.*\b(road|street|st|ave|avenue|blvd|suite|ste|po box)\b", re.IGNORECASE
+)
+
+
+def _is_address_or_copyright(stripped: str) -> bool:
+    if _ADDRESS_RE.search(stripped):
+        return True
+    lower = stripped.lower()
+    return lower.startswith("©") or lower.startswith("copyright")
 
 
 def _is_footer_cruft(line: str) -> bool:
     """Check if a trailing line looks like footer cruft (address, copyright, etc.)."""
     stripped = line.strip()
-    if not stripped:
-        return True
-    if _ADDRESS_RE.search(stripped):
-        return True
-    lower = stripped.lower()
-    if lower.startswith("©") or lower.startswith("copyright"):
-        return True
-    return False
+    return not stripped or _is_address_or_copyright(stripped)
 
 
 def _parse_author(from_header: str) -> str | None:
@@ -338,6 +437,7 @@ def _parse_date(date_header: str) -> datetime:
         parsed = email.utils.parsedate_to_datetime(date_header)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed
+        # UTC, because everything downstream writes it with a "Z".
+        return parsed.astimezone(timezone.utc)
     except Exception:
         return datetime.now(timezone.utc)
