@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import amperstand_core.feed as feed_mod
+from amperstand_core.extractor import CaptureError, CaptureWalledError
 from amperstand_core.feed import FeedEntry, parse_feed
 from amperstand_core.models import CapturedContent, ContentType
 from amperstand_core.server.app import app
@@ -105,6 +106,12 @@ def article(url: str) -> CapturedContent:
     return CapturedContent(url=url, title="From the page", content_markdown="the page's own text")
 
 
+def end_backoff() -> None:
+    """Let every page that failed be fetched again, as if its wait were over."""
+    with sqlite3.connect(feeds._registry().path) as conn:
+        conn.execute("UPDATE entry_failures SET next_attempt_at = '2000-01-01T00:00:00Z'")
+
+
 @pytest.mark.parametrize("status, body, why", [
     (404, "<html><body>gone</body></html>", "HTTP 404"),
     (500, "", "HTTP 500"),
@@ -125,7 +132,7 @@ def test_a_new_feed_without_posts_is_fine(site, client: TestClient) -> None:
 
 def test_the_feeds_own_text_is_used_when_the_page_fails(site, client: TestClient, monkeypatch) -> None:
     def blocked(url: str):
-        raise RuntimeError("bot check")
+        raise CaptureWalledError("bot check", reason="made up")
 
     monkeypatch.setattr(feeds, "extract_article", blocked)
     site.pages["/feed"] = (200, rss(item(2, LONG), item(1)))
@@ -146,7 +153,7 @@ def test_the_feeds_text_is_replaced_once_the_page_works(site, client: TestClient
     def page(url: str) -> CapturedContent:
         calls.append(url)
         if not up:
-            raise TimeoutError("timed out")
+            raise CaptureError("Failed to fetch URL: timed out")
         return article(url)
 
     monkeypatch.setattr(feeds, "extract_article", page)
@@ -158,8 +165,10 @@ def test_the_feeds_text_is_replaced_once_the_page_works(site, client: TestClient
     assert (still_down["captured"], still_down["skipped"], still_down["failed"]) == (0, 1, 0)
     (doc,) = docs(client)
     assert doc["extra"]["captured_from"] == "feed"
+    assert len(calls) == 1  # the page waits out its backoff
 
     up = True
+    end_backoff()
     r = sync(client, site.url + "/feed")
     assert (r["captured"], r["skipped"], r["failed"]) == (0, 1, 0)
     assert r["row"]["last_new_at"] == first_new_at
@@ -172,7 +181,7 @@ def test_the_feeds_text_is_replaced_once_the_page_works(site, client: TestClient
     assert replaced["captured_at"].startswith("2025-12-01T09:00:00")
 
     sync(client, site.url + "/feed")
-    assert len(calls) == 3  # a page read once is not read again
+    assert len(calls) == 2  # a page read once is not read again
 
 
 def test_a_youtube_entry_waits_for_its_transcript(site, client: TestClient, monkeypatch) -> None:
@@ -297,3 +306,96 @@ def test_an_existing_registry_gets_the_new_column(tmp_path: Path) -> None:
     assert reg.get("a")["last_new_at"]
     reg.record_sync("a", status="ok")
     assert reg.get("a")["last_new_at"]
+
+
+# ── a page behind a lasting wall ───────────────────────────────────
+
+
+def test_a_walled_page_is_not_fetched_at_every_sync(site, client: TestClient, monkeypatch) -> None:
+    calls: list[str] = []
+
+    def walled(url: str):
+        calls.append(url)
+        raise CaptureWalledError(f"Anti-bot wall served for {url}: made up.", reason="made up")
+
+    monkeypatch.setattr(feeds, "extract_article", walled)
+    site.pages["/feed"] = (200, rss(item(1)))  # a teaser: no text to fall back on
+    first = sync(client, site.url + "/feed")
+    assert first["failed"] == 1 and len(calls) == 1
+
+    again = sync(client, site.url + "/feed")
+    assert again["failed"] == 1 and len(calls) == 1
+    assert "next try after" in again["row"]["last_error"]
+
+    end_backoff()
+    sync(client, site.url + "/feed")
+    assert len(calls) == 2
+
+
+def test_a_post_saved_from_the_feed_waits_before_its_page_is_tried_again(
+    site, client: TestClient, monkeypatch
+) -> None:
+    calls: list[str] = []
+
+    def walled(url: str):
+        calls.append(url)
+        raise CaptureWalledError("bot check", reason="made up")
+
+    monkeypatch.setattr(feeds, "extract_article", walled)
+    site.pages["/feed"] = (200, rss(item(1, LONG)))
+    assert sync(client, site.url + "/feed")["captured"] == 1
+    for _ in range(3):
+        sync(client, site.url + "/feed")
+    assert len(calls) == 1
+    (doc,) = docs(client)
+    assert doc["extra"]["captured_from"] == "feed"
+
+
+def test_each_failure_doubles_the_wait(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    registry = FeedRegistry(tmp_path / "feeds.db")
+    url = "https://blog.example/1"
+
+    def hours_left(next_at: str) -> float:
+        due = datetime.fromisoformat(next_at.replace("Z", "+00:00"))
+        return (due - datetime.now(timezone.utc)).total_seconds() / 3600
+
+    waits = [round(hours_left(registry.record_entry_failure(url, "wall"))) for _ in range(9)]
+    assert waits == [2, 4, 8, 16, 32, 64, 128, 168, 168]
+    assert registry.entry_retry_at(url) is not None
+    registry.clear_entry_failure(url)
+    assert registry.entry_retry_at(url) is None
+
+
+def test_a_page_that_reads_again_is_forgotten(site, client: TestClient, monkeypatch) -> None:
+    up = False
+
+    def page(url: str) -> CapturedContent:
+        if not up:
+            raise CaptureWalledError("bot check", reason="made up")
+        return article(url)
+
+    monkeypatch.setattr(feeds, "extract_article", page)
+    site.pages["/feed"] = (200, rss(item(1)))
+    sync(client, site.url + "/feed")
+    assert feeds._registry().entry_retry_at("https://blog.example/1") is not None
+
+    up = True
+    end_backoff()
+    assert sync(client, site.url + "/feed")["captured"] == 1
+    with sqlite3.connect(feeds._registry().path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM entry_failures").fetchone()[0] == 0
+
+
+def test_a_fault_that_is_not_a_page_failure_is_not_hidden(
+    site, client: TestClient, monkeypatch
+) -> None:
+    def broken(url: str):
+        raise TypeError("a bug in the extractor")
+
+    monkeypatch.setattr(feeds, "extract_article", broken)
+    site.pages["/feed"] = (200, rss(item(1, LONG)))
+    r = sync(client, site.url + "/feed")
+    assert (r["captured"], r["failed"]) == (0, 1)
+    assert docs(client) == []

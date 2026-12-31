@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from amperstand_core.converter import to_markdown
 from amperstand_core.extractor import (
+    CaptureError,
     extract_article,
     is_linkedin_url,
     is_youtube_url,
@@ -161,7 +162,33 @@ def _capture_entry(entry_url: str):
         return extract_youtube(entry_url)
     if is_linkedin_url(entry_url):
         return extract_linkedin(entry_url)
-    return extract_article(entry_url)
+    return _read_page(entry_url)
+
+
+class EntryBackedOff(CaptureError):
+    """The entry's page failed before and its wait isn't over."""
+
+
+def _read_page(entry_url: str):
+    """Fetch an entry's page unless it failed recently.
+
+    A page no route could read went through every route, the headless
+    browser included, and a sync runs every 30 minutes. So a failure holds
+    the page back, 2 h at first and doubling to a week (`FeedRegistry.
+    record_entry_failure`), and a page that reads again is forgotten.
+    """
+    registry = _registry()
+    retry_at = registry.entry_retry_at(entry_url)
+    if retry_at:
+        raise EntryBackedOff(f"{entry_url} could not be read before; next try after {retry_at}")
+    try:
+        content = extract_article(entry_url)
+    except CaptureError as exc:
+        retry_at = registry.record_entry_failure(entry_url, str(exc))
+        log.info("%s: page not read, next try after %s", entry_url, retry_at)
+        raise
+    registry.clear_entry_failure(entry_url)
+    return content
 
 
 def _is_article(url: str) -> bool:
@@ -176,9 +203,9 @@ def _add_entry(
     """Save one entry. Returns its doc and whether the doc is new.
 
     When an article's page can't be read and the feed carries the whole post,
-    the post is saved from the feed's text with `captured_from: feed`. A page
-    can fail for a moment, so each later call tries it again and replaces the
-    text once it can be read. Raises when there is nothing to save.
+    the post is saved from the feed's text with `captured_from: feed`. Later
+    calls try the page again once its wait is over (see `_read_page`) and
+    replace the text when it can be read. Raises when there is nothing to save.
     """
     existing = store.find_by_source(entry.url)
     placeholder = existing is not None and existing.extra.get("captured_from") == "feed"
@@ -187,7 +214,9 @@ def _add_entry(
     try:
         content = _capture_entry(entry.url)
         captured_from = "page" if placeholder else None
-    except Exception as exc:
+    except CaptureError as exc:
+        # The page couldn't be read, or is held back after failing before.
+        # Anything else is a fault, not a page to wait for, and isn't hidden.
         if placeholder:
             log.info("%s: page still not readable, keeping the feed's text: %s", entry.url, exc)
             return existing, False
