@@ -76,8 +76,8 @@ class MailboxState:
 
     waiting: dict[str, dict] = field(default_factory=dict)
     """UIDs whose save failed for a reason that may pass:
-    {"tries", "next_at", "sent", "error"}. Tried again from `next_at` on, with
-    no limit."""
+    {"tries", "since", "next_at", "sent", "error"}, `since` being the first
+    failure. Tried again from `next_at` on, with no limit."""
 
     last_check_at: str | None = None
     """Last time the mailbox answered."""
@@ -152,10 +152,11 @@ class MailboxState:
     def wait(self, uid: int, error: str, sent: datetime | None, now: datetime) -> datetime:
         """A failure that may pass. Returns when the mail is tried next."""
         key = str(uid)
-        tries = self.waiting.get(key, {}).get("tries", 0) + 1
+        before = self.waiting.get(key, {})
+        tries = before.get("tries", 0) + 1
         pause = min(FIRST_WAIT * 2 ** (tries - 1), MAX_WAIT)
-        self.waiting[key] = {"tries": tries, "next_at": _iso(now + pause),
-                             "sent": _iso(sent), "error": error[:300]}
+        self.waiting[key] = {"tries": tries, "since": before.get("since") or _iso(now),
+                             "next_at": _iso(now + pause), "sent": _iso(sent), "error": error[:300]}
         return now + pause
 
     def done_with(self, uid: int, saved: bool = False) -> None:

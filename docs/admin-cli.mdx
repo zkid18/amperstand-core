@@ -178,12 +178,14 @@ The running watcher picks the request up on its next check and goes through all 
 
 ### `check-sources` — alert when something stops coming in
 
-Run every 15 minutes by `amperstand-check-sources.timer`, apart from the processes it checks.
+Run by `amperstand-check-sources.timer`, apart from the processes it checks.
 
 ```bash
-amperstand-admin check-sources --dry-run   # print what is wrong now, send nothing
-amperstand-admin check-sources --test      # send one test alert
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin check-sources --dry-run   # print what is wrong now, send nothing
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin check-sources --test      # send one test alert, nothing else
 ```
+
+Neither changes what the timer has already sent or still has to send.
 
 See [Alerts](/configuration#alerts) for what is checked and where alerts go.
 

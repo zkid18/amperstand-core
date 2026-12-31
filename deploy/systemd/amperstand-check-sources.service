@@ -11,6 +11,8 @@ Group=amperstand
 WorkingDirectory=/var/lib/amperstand
 EnvironmentFile=/etc/amperstand/env
 ExecStart=/opt/amperstand/venv/bin/amperstand-admin check-sources
+# A look takes seconds. One that hangs must not hold back the next ones.
+TimeoutStartSec=5min
 StandardOutput=journal
 StandardError=journal
 

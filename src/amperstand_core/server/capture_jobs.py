@@ -33,7 +33,7 @@ from amperstand_core.store.ids import new_id as _new_doc_id
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 # Tables first, then column migrations, then indexes — in that order. An index
 # over a column added by a migration can only be built once the migration has
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     body_hash       TEXT,
     error           TEXT,
     attempts        INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT
+    next_attempt_at TEXT,
+    permanent       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -148,6 +149,11 @@ class JobStore:
         if "next_attempt_at" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN next_attempt_at TEXT")
             logger.info("capture-jobs: migrated schema to v%d", _SCHEMA_VERSION)
+        if "permanent" not in cols:
+            # 1 on a job the extractor declared failed for good: the link,
+            # not the server, is the problem.
+            conn.execute("ALTER TABLE jobs ADD COLUMN permanent INTEGER NOT NULL DEFAULT 0")
+            logger.info("capture-jobs: migrated schema to v%d", _SCHEMA_VERSION)
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -225,21 +231,43 @@ class JobStore:
             )
 
     def last_finished(self, limit: int) -> list[tuple[str, str | None]]:
-        """(status, error) of the newest jobs that ended, newest first."""
+        """(status, error) of the newest jobs that ended, newest first. Jobs
+        that failed for good because of their link are left out: they say
+        nothing about whether saving works."""
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT status, error FROM jobs WHERE status IN (?, ?)"
+                "SELECT status, error FROM jobs"
+                " WHERE status = ? OR (status = ? AND permanent = 0)"
                 " ORDER BY completed_at DESC, id DESC LIMIT ?",
                 (STATUS_DONE, STATUS_FAILED, limit),
             ).fetchall()
         return [(r["status"], r["error"]) for r in rows]
 
+    def progress(self) -> tuple[str | None, str | None, str | None]:
+        """(ready, running, last_move) to tell a stuck queue from a busy one:
+        since when the longest-waiting job could run, since when the oldest
+        running job runs, and the last time any job started or ended."""
+        with self._conn() as conn:
+            ready = conn.execute(
+                "SELECT MIN(COALESCE(next_attempt_at, created_at)) FROM jobs"
+                " WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+                (STATUS_QUEUED, _now()),
+            ).fetchone()[0]
+            running = conn.execute(
+                "SELECT MIN(started_at) FROM jobs WHERE status = ?", (STATUS_RUNNING,),
+            ).fetchone()[0]
+            started, ended = conn.execute(
+                "SELECT MAX(started_at), MAX(completed_at) FROM jobs",
+            ).fetchone()
+        return ready, running, max(filter(None, (started, ended)), default=None)
+
     def mark_failed(self, job_id: str, error: str) -> None:
-        """Terminal failure — no further retries."""
+        """Terminal failure — no further retries. For failures the extractor
+        declared permanent: a property of the link, not of the moment."""
         with self._write_lock, self._conn() as conn:
             conn.execute(
                 "UPDATE jobs SET status = ?, completed_at = ?, error = ?,"
-                " next_attempt_at = NULL"
+                " next_attempt_at = NULL, permanent = 1"
                 " WHERE id = ?",
                 (STATUS_FAILED, _now(), error[:2000], job_id),
             )
@@ -273,7 +301,7 @@ class JobStore:
                 return STATUS_QUEUED, next_at
             conn.execute(
                 "UPDATE jobs SET status = ?, completed_at = ?, error = ?,"
-                " next_attempt_at = NULL WHERE id = ?",
+                " next_attempt_at = NULL, permanent = 0 WHERE id = ?",
                 (STATUS_FAILED, _now(), error[:2000], job_id),
             )
             return STATUS_FAILED, None
@@ -284,7 +312,7 @@ class JobStore:
         with self._write_lock, self._conn() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET status = ?, attempts = 0, started_at = NULL,"
-                " completed_at = NULL, next_attempt_at = NULL"
+                " completed_at = NULL, next_attempt_at = NULL, permanent = 0"
                 " WHERE id = ? AND status = ?",
                 (STATUS_QUEUED, job_id, STATUS_FAILED),
             )
@@ -299,7 +327,8 @@ class JobStore:
         with self._write_lock, self._conn() as conn:
             sql = (
                 "UPDATE jobs SET status = ?, attempts = 0, started_at = NULL,"
-                " completed_at = NULL, next_attempt_at = NULL WHERE status = ?"
+                " completed_at = NULL, next_attempt_at = NULL, permanent = 0"
+                " WHERE status = ?"
             )
             params: tuple = (STATUS_QUEUED, STATUS_FAILED)
             if limit is not None:
