@@ -53,12 +53,27 @@ curl -X POST http://localhost:8765/vault \
     -H "Authorization: Bearer $KEY" \
     -H "Content-Type: application/json" \
     -d '{
-      "content": "# Quick thought\n\nThe vault is just files.",
+      "body": "# Quick thought\n\nThe vault is just files.",
       "frontmatter": {"type": "note", "tags": ["meta"]}
     }'
 ```
 
 Returns the created doc (same shape as `GET /vault/{id}` below) with status `201`.
+
+### Front matter in the body
+
+When a `body` starts with a YAML front matter block that names a `title`, `source` or `url`, the block moves into the doc's metadata and the stored body starts after it:
+
+| In the block | Becomes |
+|---|---|
+| `title`, `type` | the same field, kept as written (`title: yes` is the text "yes") |
+| `source`, or `url` when there is no `source` | `source` |
+| `author` | `author`; a list is joined with commas, and `[[Name]]` links become `Name` |
+| `captured_at`, `captured`, `created`, `date` | `captured_at`: the first one that reads as a date |
+| `tags` | `tags`; a comma-separated string is split |
+| anything else | a field of its own |
+
+Fields sent in `frontmatter` win over the block. The block stays in the body when its YAML is invalid, when it uses aliases (`&name`, `*name`), when it is longer than 4,000 characters, or when a `title`, `source`, `url`, `type` or `author` in it isn't text.
 
 ## GET /vault/{doc_id}
 
@@ -89,7 +104,7 @@ curl -H "Authorization: Bearer $KEY" \
 
 ## PUT /vault/{doc_id}
 
-Replace the body. The `id`, `created_at`, and `body_hash` are server-controlled — they're recomputed.
+Replace the body. The `id`, `created_at`, and `body_hash` are server-controlled — they're recomputed. A `captured_at` in `frontmatter` changes the doc's date. A body that starts with front matter is read as in [POST /vault](#front-matter-in-the-body).
 
 ```bash
 curl -X PUT http://localhost:8765/vault/01JK... \
