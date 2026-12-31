@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from calendar import timegm
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -11,6 +12,12 @@ from bs4 import BeautifulSoup
 from markdownify import markdownify
 
 from amperstand_core.extractor import is_youtube_url
+
+# A feed text shorter than this is a teaser, not the post.
+_TEASER_WORDS = 150
+# Chinese and Japanese write words without spaces between them: two of these
+# characters count as one word.
+_CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿]")
 
 
 @dataclass
@@ -23,13 +30,27 @@ class FeedEntry:
     published: datetime | None = None
     is_youtube: bool = False
     content_html: str | None = None
-    """The post itself, when the feed carries more than a teaser."""
+    """The longest text the feed gives for the entry: a teaser or the post."""
 
-    def content_markdown(self) -> str:
-        soup = BeautifulSoup(self.content_html or "", "html.parser")
+    def full_text(self) -> str | None:
+        """The entry's text as markdown, or None when it is only a teaser.
+
+        Parsed on demand: most entries are read from their page, so the feed's
+        text is only needed when the page fails.
+        """
+        if not self.content_html:
+            return None
+        soup = BeautifulSoup(self.content_html, "html.parser")
         for tag in soup.find_all(["script", "style", "noscript"]):
             tag.decompose()
+        if _word_count(soup.get_text(" ")) < _TEASER_WORDS:
+            return None
         return markdownify(str(soup), heading_style="ATX").strip()
+
+
+def _word_count(text: str) -> int:
+    cjk = len(_CJK.findall(text))
+    return len(_CJK.sub(" ", text).split()) + cjk // 2
 
 
 @dataclass
@@ -57,7 +78,10 @@ def parse_feed(feed_url: str) -> FeedInfo:
     harmless = (feedparser.NonXMLContentType, feedparser.CharacterEncodingOverride)
     if d.bozo and not d.entries and not isinstance(d.bozo_exception, harmless):
         raise ValueError(f"Failed to parse feed: {feed_url} — {d.bozo_exception}")
-    if not d.version and not d.entries:
+    # feedparser stops before it sets a version when the body is empty.
+    if "version" not in d and not d.entries:
+        raise ValueError(f"empty response (HTTP {status}) from {feed_url}")
+    if not d.get("version") and not d.entries:
         raise ValueError(f"not an RSS or Atom feed: {feed_url}")
 
     feed_title = d.feed.get("title", feed_url)
@@ -82,7 +106,7 @@ def parse_feed(feed_url: str) -> FeedInfo:
                 author=entry.get("author"),
                 published=published,
                 is_youtube=is_youtube_url(link),
-                content_html=_full_text(entry),
+                content_html=_longest_text(entry),
             )
         )
 
@@ -94,12 +118,8 @@ def parse_feed(feed_url: str) -> FeedInfo:
     )
 
 
-_TEASER_WORDS = 150
-
-
-def _full_text(entry) -> str | None:
-    """The longest text in the entry, if it is long enough to be the post."""
-    texts = [c.get("value") or "" for c in entry.get("content") or []] + [entry.get("summary") or ""]
-    longest = max(texts, key=len)
-    words = len(BeautifulSoup(longest, "html.parser").get_text(" ").split()) if longest else 0
-    return longest if words >= _TEASER_WORDS else None
+def _longest_text(entry) -> str | None:
+    """The entry's longest text: the post when the feed carries it, else the teaser."""
+    texts = [c.get("value") or "" for c in entry.get("content") or []]
+    texts.append(entry.get("summary") or "")
+    return max(texts, key=len) or None

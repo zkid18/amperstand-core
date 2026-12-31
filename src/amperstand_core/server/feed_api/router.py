@@ -164,49 +164,78 @@ def _capture_entry(entry_url: str):
     return extract_article(entry_url)
 
 
+def _is_article(url: str) -> bool:
+    """Whether the entry is read as a web page. A feed's text can't stand in
+    for a YouTube transcript or a LinkedIn post."""
+    return not (is_youtube_url(url) or is_linkedin_url(url))
+
+
 def _add_entry(
     store: MarkdownStore, entry: FeedEntry, *, feed_url: str, tags: list[str]
 ) -> tuple[DocMeta, bool]:
-    """Save one entry. Returns its doc and whether it is new. Raises when
-    neither the page nor the feed gives a text."""
+    """Save one entry. Returns its doc and whether the doc is new.
+
+    When an article's page can't be read and the feed carries the whole post,
+    the post is saved from the feed's text with `captured_from: feed`. A page
+    can fail for a moment, so each later call tries it again and replaces the
+    text once it can be read. Raises when there is nothing to save.
+    """
     existing = store.find_by_source(entry.url)
-    if existing is not None:
+    placeholder = existing is not None and existing.extra.get("captured_from") == "feed"
+    if existing is not None and not placeholder:
         return existing, False
     try:
         content = _capture_entry(entry.url)
+        captured_from = "page" if placeholder else None
     except Exception as exc:
-        # A page behind a login or a bot check: many feeds carry the whole post.
-        if not entry.content_html:
-            raise
-        log.info("%s: using the text in the feed, the page failed: %s", entry.url, exc)
-        content = CapturedContent(
-            url=entry.url, title=entry.title, author=entry.author,
-            content_markdown=entry.content_markdown(),
-        )
-    # The page may name another address for itself than the feed does. Without
-    # this look, such an entry is saved again at every sync.
-    if content.url != entry.url:
-        existing = store.find_by_source(content.url)
-        if existing is not None:
+        if placeholder:
+            log.info("%s: page still not readable, keeping the feed's text: %s", entry.url, exc)
             return existing, False
+        text = entry.full_text() if _is_article(entry.url) else None
+        if text is None:
+            raise
+        log.info("%s: page not readable, using the feed's text: %s", entry.url, exc)
+        content = CapturedContent(
+            url=entry.url, title=entry.title, author=entry.author, content_markdown=text,
+        )
+        captured_from = "feed"
 
-    # Feed metadata fills in gaps the extractor missed. captured_at gets the
-    # feed's published timestamp so timeline views show essays in publication
-    # order, not import order.
     fm: dict = {
         "title": content.title,
-        "source": content.url,
+        # A placeholder's source makes the store replace it in place.
+        "source": existing.source if placeholder else content.url,
         "type": content.content_type.value,
-        "feed_url": feed_url,
     }
     author = getattr(content, "author", None) or entry.author
     if author:
         fm["author"] = author
-    if tags:
-        fm["tags"] = list(tags)
-    if entry.published is not None:
-        fm["captured_at"] = entry.published
-    return store.create(to_markdown(content), fm).meta, True
+    if captured_from:
+        fm["captured_from"] = captured_from
+    if not placeholder:
+        # Feed metadata fills in gaps the extractor missed. captured_at gets
+        # the feed's published timestamp so timeline views show essays in
+        # publication order, not import order. A replaced placeholder keeps
+        # its date, tags and feed_url.
+        fm["feed_url"] = feed_url
+        if tags:
+            fm["tags"] = list(tags)
+        if entry.published is not None:
+            fm["captured_at"] = entry.published
+    try:
+        doc = store.create(to_markdown(content), fm)
+    except Exception:
+        log.exception("feed entry %s: saving failed", entry.url)
+        raise
+    return doc.meta, not placeholder
+
+
+def _newest(entries: list[FeedEntry]) -> FeedEntry | None:
+    """The entry with the latest date, or the first one when none is dated.
+    Most feeds list the newest entry first, but not all of them."""
+    dated = [e for e in entries if e.published is not None]
+    if dated:
+        return max(dated, key=lambda e: e.published)
+    return entries[0] if entries else None
 
 
 def _parse(url: str):
@@ -331,6 +360,7 @@ def _ingest_one_feed_into_registry(
     considered = all_entries[:limit]
     captured = skipped = 0
     errors: list[str] = []
+    newest = _newest(considered)
     newest_failed = False
 
     for entry in considered:
@@ -339,7 +369,7 @@ def _ingest_one_feed_into_registry(
         except Exception as exc:
             log.warning("feed entry %s not saved: %s", entry.url, exc)
             errors.append(f"{entry.url}: {exc}")
-            newest_failed |= entry is considered[0]
+            newest_failed |= entry is newest
             continue
         captured += new
         skipped += not new
