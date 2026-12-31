@@ -194,6 +194,7 @@ class MarkdownStore:
 
     def create(self, body: str, frontmatter_in: dict[str, Any] | None = None) -> VaultDoc:
         user_meta = dict(frontmatter_in or {})
+        requested_at = user_meta.pop("captured_at", None)
 
         # Idempotency: same source URL twice should not produce two docs.
         # If the source already exists in the vault:
@@ -214,8 +215,7 @@ class MarkdownStore:
 
         doc_id = new_id()
         now = _now()
-        captured_at = _coerce_captured_at(user_meta.get("captured_at")) or now
-        user_meta.pop("captured_at", None)
+        captured_at = _coerce_captured_at(requested_at) or now
 
         target = paths.doc_path(self.root, doc_id, captured_at, user_meta.get("title"))
         rel = paths.relative_to_root(self.root, target)
@@ -239,7 +239,13 @@ class MarkdownStore:
         body: str,
         frontmatter_in: dict[str, Any] | None = None,
         if_match: str | None = None,
+        captured_at: datetime | None = None,
     ) -> VaultDoc:
+        """Replace the body.
+
+        The date stays unless `captured_at`, or a `captured_at` key in
+        *frontmatter_in*, corrects it.
+        """
         existing = self.get(doc_id)
         if if_match is not None and if_match != existing.meta.content_hash:
             raise Conflict(
@@ -251,20 +257,27 @@ class MarkdownStore:
         # individual keys; otherwise a body-only update silently erases title,
         # source, type, tags, and arbitrary metadata such as sender_email.
         user_meta = dict(existing.meta.extra or {})
+        # Docs re-captured by older versions can carry the requested date as
+        # a plain `captured_at` key. The date lives in `captured`; that copy
+        # is dropped, never applied.
+        user_meta.pop("captured_at", None)
         user_meta.update({
             "title": existing.meta.title,
             "source": existing.meta.source,
             "type": existing.meta.content_type,
             "tags": existing.meta.tags,
         })
+        requested_at = None
         if frontmatter_in is not None:
-            user_meta.update(frontmatter_in)
+            changes = dict(frontmatter_in)
+            requested_at = _coerce_captured_at(changes.pop("captured_at", None))
+            user_meta.update(changes)
         now = _now()
         doc = self._write(
             doc_id=doc_id,
             target=target,
             rel_path=existing.meta.path,
-            captured_at=existing.meta.captured_at,
+            captured_at=captured_at or requested_at or existing.meta.captured_at,
             updated_at=now,
             user_meta=user_meta,
             body=body,

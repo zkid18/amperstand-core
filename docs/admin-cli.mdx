@@ -80,6 +80,23 @@ amperstand-admin reindex
 
 Scales linearly: ~1 min per 5,000 docs on a 1-vCPU droplet. The semantic vector index is **separate**; run `vec-rebuild` after if you use semantic search.
 
+### `repair-metadata` — docs with no source and front matter in their text
+
+```bash
+amperstand-admin backup /tmp/vault.tar.gz    # first
+amperstand-admin repair-metadata             # list what would change
+amperstand-admin repair-metadata --apply
+```
+
+A doc with no `source` whose text starts with its own front matter block shows as untitled, filters miss it, and saving the same page again makes a second copy. `repair-metadata` moves that block into the doc's metadata, the way [`POST /vault`](/api-reference/vault-docs#front-matter-in-the-body) does on save. Docs with a `source` are left alone.
+
+- A date the block changes shows as `old -> new`, in UTC. A doc with a `feed_url` keeps its date.
+- `is also on <id>` marks a doc whose new source another doc already has. After `--apply`, `python3 scripts/dedupe_by_source.py --root <data dir> --dry-run` lists every source held by more than one doc.
+- A file that can't be read is listed as `skipped`, the rest are repaired, and the command exits with code 1.
+- Repaired docs count as updated at the time of the run.
+
+The vault watcher (`amperstand-vault-watcher`) reindexes the changed files for search. Without it, run `scripts/reindex_search.py --root <data dir>` afterwards. With semantic search, follow with `vec-rebuild`.
+
 ### `vec-rebuild` — backfill embeddings
 
 ```bash

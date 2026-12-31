@@ -346,6 +346,17 @@ _CHALLENGE_TITLE_STEMS = (
 )
 
 
+# Said by the page a site shows when scripts are off. x.com serves it under
+# the title "X", so the title alone doesn't give it away. Only believed on a
+# short page: an article may quote it.
+_NO_SCRIPT_MARKERS = (
+    "javascript is not available",
+    "javascript is disabled in this browser",
+    "please enable javascript or switch to a supported browser",
+)
+_NO_SCRIPT_MAX_CHARS = 1500
+
+
 # Hosts whose HTML is deliberately built for og:meta scraping rather than
 # rendered for humans — the anti-bot heuristic must NOT fire on these even
 # when their body is short and "challenge-shaped". Order matters less than
@@ -513,6 +524,10 @@ def _looks_like_challenge(
                 return True
 
     body = (text or "").strip()
+    if len(body) < _NO_SCRIPT_MAX_CHARS:
+        body_lower = body.lower().replace("’", "'")
+        if any(m in body_lower for m in _NO_SCRIPT_MARKERS):
+            return True
     weak_title = norm_title in {"", "untitled"}
     if weak_title and len(body) < 400:
         return True

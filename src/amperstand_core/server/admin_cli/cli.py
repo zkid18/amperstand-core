@@ -18,6 +18,7 @@ from amperstand_core.server.admin_cli.commands import feeds_sync as feeds_sync_c
 from amperstand_core.server.admin_cli.commands import integrity as integrity_cmd
 from amperstand_core.server.admin_cli.commands import mail as mail_cmd
 from amperstand_core.server.admin_cli.commands import reindex as reindex_cmd
+from amperstand_core.server.admin_cli.commands import repair_metadata as repair_metadata_cmd
 from amperstand_core.server.admin_cli.commands import rerank_check as rerank_check_cmd
 from amperstand_core.server.admin_cli.commands import rotate_key as rotate_key_cmd
 from amperstand_core.server.admin_cli.commands import stats as stats_cmd
@@ -51,6 +52,15 @@ EnvFileOpt = Annotated[
 def stats(env_file: EnvFileOpt = None) -> None:
     """Show vault size, doc count, oldest/newest, disk free, key status."""
     stats_cmd.run(_resolve(env_file))
+
+
+@app.command(name="repair-metadata")
+def repair_metadata(
+    env_file: EnvFileOpt = None,
+    apply: Annotated[bool, typer.Option("--apply", help="Write the changes. Without it, only list them.")] = False,
+) -> None:
+    """Move front matter at the top of a doc's text into its metadata, for docs with no source."""
+    repair_metadata_cmd.run(_resolve(env_file), apply=apply)
 
 
 @app.command(name="rotate-key")

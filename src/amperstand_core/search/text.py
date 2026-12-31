@@ -31,18 +31,40 @@ _FRONT_MATTER_RE = re.compile(r"\A\s*---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.D
 _MAX_FRONT_MATTER_CHARS = 4000
 
 
-def split_front_matter(body: str) -> tuple[dict[str, Any], str]:
+class _NoAliases:
+    """Refuse YAML aliases. With `&a` and `*a` a few hundred characters
+    stand for megabytes once the values are written out again."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):  # type: ignore[attr-defined]
+            event = self.peek_event()  # type: ignore[attr-defined]
+            raise yaml.composer.ComposerError(
+                None, None, "front matter may not use aliases", event.start_mark
+            )
+        return super().compose_node(parent, index)  # type: ignore[misc]
+
+
+class _Loader(_NoAliases, yaml.SafeLoader):
+    pass
+
+
+class _RawLoader(_NoAliases, yaml.BaseLoader):
+    """Every scalar stays the text it was written as: `title: yes` is "yes"."""
+
+
+def split_front_matter(body: str, *, raw: bool = False) -> tuple[dict[str, Any], str]:
     """Split a YAML block off the top of a *body*.
 
     Clippers and `POST /capture` save markdown that starts with its own
     front matter, below the one the store writes. Returns ({}, body) when
-    there is no such block; a horizontal rule or broken YAML is body text.
+    there is no such block; a horizontal rule, broken YAML or a block with
+    aliases is body text. With *raw*, every scalar is returned as a string.
     """
     m = _FRONT_MATTER_RE.match(body or "")
     if m is None or len(m.group(1)) > _MAX_FRONT_MATTER_CHARS:
         return {}, body
     try:
-        meta = yaml.safe_load(m.group(1))
+        meta = yaml.load(m.group(1), Loader=_RawLoader if raw else _Loader)
     except yaml.YAMLError:
         return {}, body
     if not isinstance(meta, dict) or not meta:

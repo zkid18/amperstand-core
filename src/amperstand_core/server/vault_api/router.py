@@ -23,6 +23,7 @@ from amperstand_core.search import (
 )
 from amperstand_core.search.rerank import RerankCache, section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
+from amperstand_core.store.lift import lift_front_matter
 from amperstand_core.store import (
     Conflict,
     DocMeta,
@@ -365,7 +366,7 @@ def create_doc(
     response: Response,
     store: Annotated[MarkdownStore, Depends(_store_dep)],
 ) -> DocResponse:
-    doc = store.create(payload.body, payload.frontmatter)
+    doc = store.create(*lift_front_matter(payload.body, payload.frontmatter or {}))
     response.headers["ETag"] = doc.meta.content_hash
     return _doc_to_response(doc)
 
@@ -705,13 +706,9 @@ def upsert_doc(
     store: Annotated[MarkdownStore, Depends(_store_dep)],
     if_match: str | None = Header(default=None, alias="If-Match"),
 ) -> DocResponse:
+    body, fields = lift_front_matter(payload.body, payload.frontmatter or {})
     try:
-        doc = store.upsert(
-            doc_id,
-            payload.body,
-            payload.frontmatter,
-            if_match=if_match,
-        )
+        doc = store.upsert(doc_id, body, fields, if_match=if_match)
     except Conflict as exc:
         raise HTTPException(status_code=412, detail=str(exc))
     except StoreError as exc:
