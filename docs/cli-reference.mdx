@@ -120,7 +120,7 @@ Things you might expect but should reach for elsewhere:
 | You want… | Use… |
 | --- | --- |
 | Run an IMAP fetch loop | `amperstand-email-watch.service` on the server (systemd unit; see [Deployment](/deployment)) |
-| Manage the email-sender allowlist | `amperstand-admin` on the server |
+| Manage the email-sender allowlist | `amperstand-admin mail-allow` on the server ([Admin CLI](/admin-cli)) |
 | Search or read docs | The [HTTP API](/api-reference/vault-search) — no CLI commands for this today; pipe `curl` and `jq` |
 | Capture from local HTML or an `.eml` file | The [HTTP API](/api-reference/capture) — `/capture/html` or `/email/parse` |
 | Write directly to a local folder | Not supported. The CLI is an HTTP client; the vault lives on the server. If you want files on your laptop, `rsync` the server's vault directory or mount it. |

@@ -68,7 +68,7 @@ def _load_model():
 
 
 def reload_model() -> None:
-    """Drop the cached model so the next predict_keep() picks up a new file.
+    """Drop the cached model so the next classify() picks up a new file.
 
     Called by `amperstand-admin classifier retrain` after writing a new model;
     saves a watcher restart in test/dev. Production still restarts the watcher
@@ -90,19 +90,33 @@ def _build_features(sender: str, subject: str, body: str) -> str:
     return f"{sender} {sender} {domain} {domain} {subject} {body}"
 
 
-def predict_keep(sender: str, subject: str, body: str) -> bool | None:
-    """Predict whether an email should be kept (True) or skipped (False).
+def classify(sender: str, subject: str, body: str) -> tuple[bool, float | None] | None:
+    """(keep it?, probability of KEEP), or None if the classifier isn't available.
 
-    Returns None if the classifier isn't available so the caller can fall
-    back to a heuristic instead of guessing.
+    The probability is None for a model without `predict_proba`.
     """
     model = _load_model()
     if model is None:
         return None
     feat = _build_features(sender, subject, body)
     try:
-        label = model.predict([feat])[0]
+        keep = model.predict([feat])[0] == "KEEP"
     except Exception as e:
         logger.warning("classifier: predict failed (%s), falling back", e)
         return None
-    return label == "KEEP"
+    try:
+        proba = model.predict_proba([feat])[0]
+        p_keep = float(proba[list(model.classes_).index("KEEP")])
+    except Exception:  # noqa: BLE001 - the decision stands without it
+        p_keep = None
+    return keep, p_keep
+
+
+def predict_keep(sender: str, subject: str, body: str) -> bool | None:
+    """Predict whether an email should be kept (True) or skipped (False).
+
+    Returns None if the classifier isn't available so the caller can fall
+    back to a heuristic instead of guessing.
+    """
+    result = classify(sender, subject, body)
+    return None if result is None else result[0]

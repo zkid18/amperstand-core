@@ -1,6 +1,6 @@
-"""Detect whether an email is a newsletter vs personal mail or promo.
+"""Detect whether an email is a newsletter vs personal mail, promo or notification.
 
-Domain lists (NEWSLETTER_DOMAINS, PROMO_DOMAINS) live in
+Domain lists (newsletter, promo and notification domains) live in
 data/newsletter_domains.yaml and are loaded via `newsletter_domains.load_domains()`
 — editable by the user without code changes. See that module for override
 semantics. `amperstand-admin classifier domains` prints what's currently in
@@ -9,14 +9,12 @@ effect.
 
 from __future__ import annotations
 
-import logging
 import re
 from email.message import EmailMessage
+from email.utils import collapse_rfc2231_value
 
-from amperstand_core.newsletter_classifier import predict_keep
+from amperstand_core.newsletter_classifier import classify
 from amperstand_core.newsletter_domains import load_domains
-
-logger = logging.getLogger(__name__)
 
 MIN_WORD_COUNT = 500
 
@@ -38,77 +36,86 @@ def _domain_of(address: str) -> str:
     return domain.lower()
 
 
-def _matches_domain_set(msg: EmailMessage, domains) -> bool:
-    """Check if Return-Path or From domain is in the given set."""
-    for header_name in ("return-path", "from"):
-        value = str(msg.get(header_name, ""))
-        m = _EMAIL_RE.search(value)
+def _match(msg: EmailMessage, domains) -> str | None:
+    """`<listed domain> (<header>)` if the From or Return-Path address is in
+    one of `domains` or a subdomain of it, else None."""
+    for header_name in ("from", "return-path"):
+        m = _EMAIL_RE.search(str(msg.get(header_name, "")))
         if m:
             domain = _domain_of(m.group(1))
-            if any(domain.endswith(d) for d in domains):
+            hits = [d for d in domains if domain == d or domain.endswith(f".{d}")]
+            if hits:
+                return f"{max(hits, key=len)} ({header_name})"
+    return None
+
+
+# Set by the service itself, whatever address it writes from.
+_NOTIFICATION_HEADERS = ("x-github-reason", "x-gitlab-project", "x-jira-fingerprint")
+
+
+def _is_invite(msg: EmailMessage) -> bool:
+    """A calendar part that asks for an answer. An "add to calendar" file
+    (method PUBLISH, or none) is not an invite."""
+    for part in msg.walk():
+        if part.get_content_type() == "text/calendar":
+            method = collapse_rfc2231_value(part.get_param("method", "") or "")
+            if method.strip().upper() == "REQUEST":
                 return True
     return False
 
 
 def is_newsletter(msg: EmailMessage) -> bool:
-    """Determine whether an email is likely a newsletter worth capturing.
+    """Is this email a newsletter worth keeping? See `verdict`."""
+    return verdict(msg)[0]
 
-    The old heuristic was too lax — bare `List-Id` header was enough to pass,
-    which let in every commercial mailing list (real-estate listings, RZD
-    loyalty mailers, cashback promos). All of those set `List-Id` because
-    it's required mailing-list etiquette.
 
-    New rules (pass ONLY if explicit signal):
-    - Promo domain blocklist + noreply@ → always reject.
-    - Known newsletter platform domain → accept (Substack, Beehiiv, etc).
-    - List-Id present **and** substantial text body → accept (catches
-      self-hosted newsletters that don't use a recognized platform).
-    - Anything else → reject. Sender can be added by hand via
-      `amperstand email allow <sender>` if it's something we actually want.
+def verdict(msg: EmailMessage, allowed: str | None = None) -> tuple[bool, str]:
+    """(keep it?, why). The reason names a rule, and at most a listed domain
+    and the header it was found in: nothing from the mail itself.
 
-    Pure-word-count fallback removed — Brazilian real-estate listings have
-    >200 words of property descriptions and were sneaking through.
+    `allowed` is the allowlist entry the sender matches, if any: an address,
+    or `@domain`. In this order:
+    - An allowlisted address, or a domain in the user's own
+      `newsletter_domains` → keep.
+    - A notification domain → reject.
+    - An allowlisted `@domain` → keep.
+    - A notification header, a calendar invite, a promo domain, noreply@ → reject.
+    - A bundled newsletter platform domain → keep (Substack, Beehiiv, etc).
+    - `List-Id` present → the classifier decides (TF-IDF + LogReg trained on
+      LLM-bootstrapped labels), or the word count where it isn't available.
+      A bare `List-Id` is not enough: every commercial mailing list sets one.
+    - Anything else → reject.
     """
-    sender = get_sender_email(msg)
     domains = load_domains()
+    if allowed and not allowed.startswith("@"):
+        return True, "allowlisted address"
+    if hit := _match(msg, domains.own_newsletter_domains):
+        return True, f"your newsletter domain {hit}"
+    if hit := _match(msg, domains.notification_domains):
+        return False, f"notification domain {hit}"
+    if allowed:
+        return True, f"allowlisted domain {allowed}"
+    for name in _NOTIFICATION_HEADERS:
+        if msg.get(name):
+            return False, f"notification header {name}"
+    if _is_invite(msg):
+        return False, "calendar invite"
+    if hit := _match(msg, domains.promo_domains):
+        return False, f"promo domain {hit}"
+    if get_sender_email(msg).startswith(("noreply@", "no-reply@")):
+        return False, "noreply address"
+    if hit := _match(msg, domains.newsletter_domains):
+        return True, f"newsletter platform {hit}"
 
-    # Hard rejects first — these always lose, regardless of other signals.
-    if _matches_domain_set(msg, domains.promo_domains):
-        logger.debug("Rejected (promo domain): %s", sender)
-        return False
-    if sender.startswith("noreply@") or sender.startswith("no-reply@"):
-        logger.debug("Rejected (noreply pattern): %s", sender)
-        return False
-
-    # Known newsletter platforms — strong signal, accept on its own.
-    if _matches_domain_set(msg, domains.newsletter_domains):
-        logger.debug("Newsletter detected (platform domain): %s", sender)
-        return True
-
-    # Self-hosted / off-platform newsletters: List-Id is required (rules out
-    # one-off marketing email), then defer to the classifier (TF-IDF + LogReg
-    # trained on LLM-bootstrapped labels). If the classifier isn't available
-    # (no sklearn, missing model), fall back to the word-count heuristic.
     if msg.get("list-id"):
         text_body = _get_text_body(msg) or ""
-        subject = str(msg.get("subject", ""))
-        classifier_says = predict_keep(sender, subject, text_body)
-        if classifier_says is not None:
-            verdict = "KEEP" if classifier_says else "SKIP"
-            logger.debug("Classifier %s: %s — %s", verdict, sender, subject[:60])
-            return classifier_says
-        # Fallback: word-count heuristic (classifier unavailable).
-        if text_body and len(text_body.split()) >= MIN_WORD_COUNT:
-            logger.debug(
-                "Newsletter detected (fallback: List-Id + %d+ words): %s",
-                MIN_WORD_COUNT, sender,
-            )
-            return True
-        logger.debug("Rejected (fallback: List-Id but body too short): %s", sender)
-        return False
-
-    logger.debug("Rejected (no signals matched): %s", sender)
-    return False
+        result = classify(get_sender_email(msg), str(msg.get("subject", "")), text_body)
+        if result is not None:
+            keep, p_keep = result
+            return keep, "classifier" if p_keep is None else f"classifier, keep probability {p_keep:.2f}"
+        keep = len(text_body.split()) >= MIN_WORD_COUNT
+        return keep, "mailing list, long" if keep else "mailing list, short"
+    return False, "not a mailing list"
 
 
 def _get_text_body(msg: EmailMessage) -> str | None:

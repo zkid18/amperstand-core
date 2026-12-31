@@ -53,11 +53,39 @@ class MailSettings:
         config.pop("imap", None)
         _dump(self._config, config)
 
+    def allowlist_entry(self, sender: str) -> str | None:
+        """The allowlist entry for this address: the address itself, or its
+        `@domain`. None if neither is on the list."""
+        sender = sender.lower()
+        allowed = self.allowed_senders()
+        if sender in allowed:
+            return sender
+        return next((s for s in allowed if s.startswith("@") and sender.endswith(s)), None)
+
     def always_saved(self, sender: str) -> bool:
         """Is the address, or its `@domain`, on the allowlist?"""
-        sender = sender.lower()
-        allowed = [s.lower() for s in _load(self._state).get("email_senders", [])]
-        return any(sender == s or (s.startswith("@") and sender.endswith(s)) for s in allowed)
+        return self.allowlist_entry(sender) is not None
+
+    def allowed_senders(self) -> list[str]:
+        return [s.lower() for s in _load(self._state).get("email_senders", [])]
+
+    def allow(self, sender: str) -> bool:
+        """Put an address or `@domain` on the allowlist. False if it was there."""
+        return self._change_allowlist(sender.strip().lower(), add=True)
+
+    def disallow(self, sender: str) -> bool:
+        """Take an address or `@domain` off the allowlist. False if it wasn't there."""
+        return self._change_allowlist(sender.strip().lower(), add=False)
+
+    def _change_allowlist(self, sender: str, *, add: bool) -> bool:
+        with self._lock:
+            state = _load(self._state)
+            allowed = [s.lower() for s in state.get("email_senders", [])]
+            if (sender in allowed) == add:
+                return False
+            state["email_senders"] = allowed + [sender] if add else [s for s in allowed if s != sender]
+            _dump(self._state, state)
+            return True
 
     def is_saved(self, source: str) -> bool:
         with self._lock:

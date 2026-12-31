@@ -130,8 +130,31 @@ def test_skipped_mail_is_logged_without_its_subject(home: Path, caplog: pytest.L
     from amperstand_core.email_parser import parse_raw_to_message as parse
     assert wanted(parse(mail("Weekly")))  # its domain is on the allowlist
     assert not wanted(parse(mail("Your private invoice", sender="Bob <bob@people.example>")))
-    assert "[main] skipped mail from bob@people.example" in caplog.text
+    assert "[main] skipped mail from bob@people.example: not a mailing list" in caplog.text
     assert "invoice" not in caplog.text
+
+
+def test_mail_allow_adds_lists_and_removes(home: Path) -> None:
+    r = CliRunner().invoke(admin, ["mail-allow", "Blog@TomTunguz.com", "notifications@github.com", "@meetup.com"])
+    assert r.exit_code == 0, r.output
+    assert "blog@tomtunguz.com: added" in r.output
+    assert CliRunner().invoke(admin, ["mail-allow", "blog@tomtunguz.com"]).output.strip() == (
+        "blog@tomtunguz.com: already on the allowlist")
+    listed = CliRunner().invoke(admin, ["mail-allow"]).output.splitlines()
+    assert listed == [
+        "@letters.example",
+        "blog@tomtunguz.com",
+        "notifications@github.com  (notification domain github.com: its mail is saved)",
+        "@meetup.com  (notification domain meetup.com: has no effect)",
+    ]
+    r = CliRunner().invoke(admin, ["mail-allow", "--remove", "notifications@github.com", "a@b.example"])
+    assert r.output.splitlines() == ["notifications@github.com: removed", "a@b.example: was not on the allowlist"]
+    state = json.loads((home / "state.json").read_text())
+    assert state["email_senders"] == ["@letters.example", "blog@tomtunguz.com", "@meetup.com"]
+    assert state["captured"] == ["email://old"]
+    r = CliRunner().invoke(admin, ["mail-allow", "tomtunguz.com"])
+    assert r.exit_code == 2 and "neither an address nor an @domain" in r.output
+    assert MailSettings().allowed_senders() == ["@letters.example", "blog@tomtunguz.com", "@meetup.com"]
 
 
 def test_mail_add_tries_the_account_first(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

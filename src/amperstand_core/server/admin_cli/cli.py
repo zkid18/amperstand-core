@@ -223,6 +223,19 @@ def mail_remove(email: Annotated[str, typer.Argument(help="Address of the accoun
     mail_cmd.run_remove(email)
 
 
+@app.command(name="mail-allow")
+def mail_allow(
+    senders: Annotated[
+        list[str] | None,
+        typer.Argument(help="Addresses or @domains. None: list the allowlist."),
+    ] = None,
+    remove: Annotated[bool, typer.Option("--remove", help="Take them off instead.")] = False,
+    env_file: EnvFileOpt = None,
+) -> None:
+    """Always save mail from these senders, or list those that are."""
+    mail_cmd.run_allow(_resolve(env_file), senders or [], remove=remove)
+
+
 @app.command(name="mail-status")
 def mail_status(env_file: EnvFileOpt = None) -> None:
     """Show each watched mailbox: is it checked, newest mail, last save, last error."""

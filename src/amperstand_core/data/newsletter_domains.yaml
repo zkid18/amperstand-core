@@ -1,7 +1,7 @@
 # Newsletter filter domain lists.
 #
-# Used by amperstand_core.newsletter_filter.is_newsletter() to decide whether
-# an incoming email is worth capturing.
+# Used by amperstand_core.newsletter_filter.verdict() to decide whether an
+# incoming email is worth capturing.
 #
 # This file ships with the package as the BUNDLED DEFAULTS. To override
 # without forking the code, drop a YAML file with the same shape at:
@@ -12,14 +12,18 @@
 #
 # Override semantics: ADDITIVE. Entries in the user file are unioned with
 # these defaults — you can't remove a default this way, only add. If you
-# truly need to drop a default, edit this file and redeploy.
+# truly need to drop a default, edit this file and redeploy. A
+# domain under newsletter_domains in the user file is always kept, and is
+# taken off notification_domains. Entries match the domain and its
+# subdomains, in the From or Return-Path address; a leading `.` or `@` is
+# ignored.
 #
 # Run `amperstand-admin classifier domains` to see what's currently loaded
 # and where each entry came from.
 
-# Newsletter platform domains. Emails from these domains are hard-ACCEPTED
-# (bucket 2 in newsletter_filter.is_newsletter) — the LogReg classifier
-# isn't consulted because we trust the platform itself as the signal.
+# Newsletter platform domains. Emails from these domains are kept without
+# asking the classifier, unless a notification, promo or noreply@ rule
+# rejects them first (no-reply@substack.com, for one).
 newsletter_domains:
   - substack.com
   - beehiiv.com
@@ -31,8 +35,39 @@ newsletter_domains:
   - hubspotemail.net
   - revue.email
 
-# Promo / e-commerce ESP domains. Emails from these are hard-REJECTED
-# (bucket 1) regardless of List-Id, body length, or sender heuristics.
+# Promo / e-commerce ESP domains. Emails from these are rejected regardless
+# of List-Id, body length, or sender heuristics.
 promo_domains:
   - klaviyomail.com
   - shopifyemail.com
+
+# Services that write to you about an event, a task or a code review. They
+# send a List-Id and full sentences like a newsletter does, so the classifier
+# can't tell them apart. Rejected, even for an @domain on the allowlist.
+# To keep one sender, put its address on the allowlist
+# (`amperstand-admin mail-allow <address>`); to keep the whole domain, list it
+# under newsletter_domains in your own file.
+notification_domains:
+  # code and tasks
+  - github.com
+  - gitlab.com
+  - bitbucket.org
+  - atlassian.net
+  - atlassian.com
+  - linear.app
+  - asana.com
+  - trello.com
+  - sentry.io
+  # events
+  - meetup.com
+  - eventbrite.com
+  - eventbriteemail.com
+  - doorkeeper.jp
+  - connpass.com
+  - peatix.com
+  - lu.ma
+  - luma.com
+  - luma-mail.com
+  - calendly.com
+  # Google Calendar invites come from the organiser or google.com, so the
+  # calendar-invite rule (text/calendar; method=REQUEST) catches them instead.
