@@ -5,9 +5,23 @@ description: "Server-side RSS/Atom subscription registry."
 
 The feed registry is a SQLite table of subscriptions. The server polls them on a schedule, and every client (CLI, bot, extension) reads the same list.
 
+## How entries are saved
+
+`POST /feeds/sync` and `POST /feeds/ingest` capture each entry from its page, with the same extractors as `POST /capture`. An entry whose URL is already a doc's `source` is skipped, so each post is saved once. An entry that can't be saved is tried again at the next sync.
+
+When an article's page can't be read and the feed carries the whole post (150 words or more), the entry is saved from the feed's text with `captured_from: feed` in its frontmatter. Every sync after that tries the page again while the entry is in the feed. Once the page can be read, its text replaces the feed's text in the same doc, which keeps its ID, date and tags and gets `captured_from: page`. YouTube and LinkedIn entries are never saved from the feed's text.
+
 ## POST /feeds/preview
 
-Inspect a feed URL **without** subscribing — title, item count, sample entries. Useful for the "add feed" UI to show what the user is about to subscribe to.
+Report which entries of a feed are new and which are already in the vault. Nothing is subscribed or written.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `url` | required | Feed address. |
+| `limit` | `25` | Entries considered, in feed order (1–500). |
+| `tags` | `[]` | Tags for every doc `POST /feeds/ingest` adds. Preview ignores them. |
+
+An address without a feed (an HTTP error, an empty response, or a page that isn't RSS or Atom) answers `422`, here and in `POST /feeds/ingest`.
 
 ```bash
 curl -X POST http://localhost:8765/feeds/preview \
@@ -20,43 +34,51 @@ curl -X POST http://localhost:8765/feeds/preview \
 
 ```json
 {
-  "title": "Dan Luu",
-  "item_count": 73,
-  "sample": [
-    {"title": "...", "url": "...", "published": "2026-05-20T..."}
+  "feed_title": "Dan Luu",
+  "total_entries": 73,
+  "considered": 25,
+  "new_count": 24,
+  "skip_count": 1,
+  "entries": [
+    {"url": "https://danluu.com/...", "title": "...", "status": "skip", "existing_doc_id": "01JK..."},
+    {"url": "https://danluu.com/...", "title": "...", "status": "new", "existing_doc_id": null}
   ]
 }
 ```
 
 ## POST /feeds/register
 
-Subscribe to a feed.
+Subscribe to a feed. `name` is optional; `tags` go on every doc the feed adds. Registering a URL that is already registered merges the name and tags into its row.
 
 ```bash
 curl -X POST http://localhost:8765/feeds/register \
     -H "Authorization: Bearer $KEY" \
     -H "Content-Type: application/json" \
-    -d '{"url":"https://danluu.com/atom.xml", "label":"Dan Luu"}'
+    -d '{"url":"https://danluu.com/atom.xml", "name":"Dan Luu"}'
 ```
 
 ### Response (201)
 
 ```json
 {
-  "feed_id": "01JK...",
+  "id": "01JK...",
   "url": "https://danluu.com/atom.xml",
-  "label": "Dan Luu",
+  "name": "Dan Luu",
+  "tags": [],
   "enabled": true,
-  "last_sync": null,
-  "last_status": null
+  "created_at": "2026-06-19T18:30:00Z",
+  "last_sync_at": null,
+  "last_status": null,
+  "last_error": null,
+  "last_new_at": null
 }
 ```
 
 ## GET /feeds
 
-List all subscriptions, each with how its last sync went:
+List all subscriptions; `?enabled_only=true` leaves out paused ones. Each item is a row as `POST /feeds/register` returns it, with how its last sync went:
 
-- `last_status` is `failed` when the feed can't be read (an HTTP error, or no feed at that address), or when its newest entry can't be saved and nothing else was new.
+- `last_status` is `failed` when the feed can't be read, or when its newest entry by date can't be saved and nothing else was new.
 - `last_error` says why. It is also set on an `ok` sync that left some entries out.
 - `last_new_at` is the last sync that added something to the vault.
 
@@ -71,13 +93,16 @@ curl -H "Authorization: Bearer $KEY" \
 {
   "items": [
     {
-      "feed_id": "01JK...",
+      "id": "01JK...",
       "url": "https://danluu.com/atom.xml",
-      "label": "Dan Luu",
+      "name": "Dan Luu",
+      "tags": [],
       "enabled": true,
-      "last_sync": "2026-06-19T19:01:59Z",
+      "created_at": "2026-06-19T18:30:00Z",
+      "last_sync_at": "2026-06-19T19:01:59Z",
       "last_status": "ok",
-      "item_count": 73
+      "last_error": "1 of 25 entries not saved, first: https://danluu.com/...: ...",
+      "last_new_at": "2026-06-19T19:01:59Z"
     }
   ]
 }
@@ -103,7 +128,9 @@ curl -X POST -H "Authorization: Bearer $KEY" \
 
 ## POST /feeds/sync
 
-Run a one-shot sync across all enabled feeds. Returns counts. Typically the server runs this on a cron internally; this endpoint lets you trigger it manually.
+Sync every enabled feed once. On a systemd install, `amperstand-feed-sync.timer` calls it on a schedule. `?limit=` sets how many entries of each feed are considered, in feed order (default `25`).
+
+Each result counts the entries saved (`captured`), already in the vault (`skipped`) and not saved (`failed`). Its `status` and `error` become the feed's `last_status` and `last_error`.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $KEY" \
@@ -114,19 +141,42 @@ curl -X POST -H "Authorization: Bearer $KEY" \
 
 ```json
 {
-  "feeds_synced": 12,
-  "new_items": 7,
-  "errors": []
+  "total_feeds": 1,
+  "results": [
+    {
+      "feed_id": "01JK...",
+      "url": "https://danluu.com/atom.xml",
+      "name": "Dan Luu",
+      "status": "ok",
+      "captured": 1,
+      "skipped": 24,
+      "failed": 0,
+      "error": null
+    }
+  ]
 }
 ```
 
 ## POST /feeds/ingest
 
-Lower-level: ingest a single feed URL right now without registering it. The server fetches, parses, and persists each item. Useful for one-off imports.
+Save a feed's entries without registering it, for one-off imports. Takes the same body as `POST /feeds/preview` and answers when every entry is done.
 
 ```bash
 curl -X POST http://localhost:8765/feeds/ingest \
     -H "Authorization: Bearer $KEY" \
     -H "Content-Type: application/json" \
     -d '{"url":"https://example.com/feed.xml"}'
+```
+
+### Response
+
+```json
+{
+  "feed_title": "Example",
+  "total_entries": 10,
+  "considered": 10,
+  "captured": [{"url": "https://example.com/a", "title": "...", "doc_id": "01JK..."}],
+  "skipped": [{"url": "https://example.com/b", "title": "...", "status": "skip", "existing_doc_id": "01JK..."}],
+  "failed": [{"url": "https://example.com/c", "title": "...", "error": "..."}]
+}
 ```
