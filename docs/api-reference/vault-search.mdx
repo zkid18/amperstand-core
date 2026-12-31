@@ -28,7 +28,7 @@ Three endpoints. Same input shape; different cost/quality trade-offs.
 
 Dates are UTC: `"since": "2026-12-01"` starts at midnight UTC, and `"until": "2026-12-31"` includes that whole UTC day. For another time zone, give a date-time with its offset, such as `2026-12-01T00:00:00-05:00`.
 
-A newsletter counts as captured when it was sent, a feed item when it was published, anything else when it was saved. Some newsletters are stored with the sender's local time marked as UTC; near midnight, a date filter can put one of them on the neighbouring day. Filters apply before ranking, so a narrow filter still fills the page.
+A newsletter counts as captured when it was sent, a feed item when it was published, anything else when it was saved. Some newsletters are stored with the sender's local time marked as UTC; near midnight, a date filter can put one of them on the neighbouring day. Filters apply before ranking: a narrow filter fills the page whenever enough docs match it.
 
 ## Response (all three)
 
@@ -55,7 +55,7 @@ A newsletter counts as captured when it was sent, a feed item when it was publis
 }
 ```
 
-Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer: servers older than this ignore fields they don't know, so check it before trusting a filter. `meta.warnings` says when a query was answered in another way than asked. A query with no word to look for, such as only emoji, finds nothing by keyword; `hybrid` answers it from vectors alone.
+Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer. A server ignores request fields it doesn't know, so check `applied` before trusting a filter. `meta.warnings` says when a query was answered in another way than asked. A query with no word to look for, such as only emoji, finds nothing by keyword; `hybrid` answers it from vectors alone.
 
 ## POST /vault/search
 
