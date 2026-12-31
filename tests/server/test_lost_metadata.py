@@ -252,7 +252,7 @@ def test_repair_reports_a_source_another_doc_has(tmp_path: Path, monkeypatch: py
     r = repair()
     assert r.exit_code == 0, r.output
     assert f"is also on {good}\n" in r.output and f"is also on {good}, {first}\n" in r.output
-    assert "2 of them have a source another doc already has" in r.output
+    assert "2 of them share a source with another doc" in r.output
     assert "dedupe_by_source.py" in r.output and second in r.output
 
 

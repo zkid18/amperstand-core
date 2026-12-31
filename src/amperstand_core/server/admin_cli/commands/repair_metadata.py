@@ -77,7 +77,7 @@ def run(cfg: AdminConfig, *, apply: bool) -> None:
     typer.echo(f"{repaired} doc(s) repaired" if apply else f"{repaired} doc(s) to repair; run again with --apply")
     if shared:
         typer.echo(
-            f"{shared} of them have a source another doc already has. "
+            f"{shared} of them share a source with another doc. "
             f"To see every source held by more than one doc{' once these are applied' if not apply else ''}: "
             f"python3 scripts/dedupe_by_source.py --root {cfg.data_dir} --dry-run"
         )
