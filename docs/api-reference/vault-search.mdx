@@ -26,7 +26,9 @@ Three endpoints. Same input shape; different cost/quality trade-offs.
 | `prefer_recent` | bool | `false` | Newer docs move up among the best matches |
 | `rerank` | bool | `false` (hybrid only) | Re-score the top candidates |
 
-A newsletter counts as captured on the day it was sent, a feed item on the day it was published, anything else when it was saved. Filters apply before ranking, so a narrow filter still fills the page.
+Dates are UTC: `"since": "2026-12-01"` starts at midnight UTC, and `"until": "2026-12-31"` includes that whole UTC day. For another time zone, give a date-time with its offset, such as `2026-12-01T00:00:00-05:00`.
+
+A newsletter counts as captured when it was sent, a feed item when it was published, anything else when it was saved. Some newsletters are stored with the sender's local time marked as UTC; near midnight, a date filter can put one of them on the neighbouring day. Filters apply before ranking, so a narrow filter still fills the page.
 
 ## Response (all three)
 

@@ -81,12 +81,13 @@ class SearchOptions(BaseModel):
     )
     since: str | None = Field(
         default=None,
-        description="Only docs captured on or after this date (YYYY-MM-DD) or ISO 8601 date-time. "
-        "A newsletter counts from the day it was sent.",
+        description="Only docs captured on or after this date (YYYY-MM-DD, from midnight UTC) or "
+        "ISO 8601 date-time. A newsletter counts from when it was sent.",
     )
     until: str | None = Field(
         default=None,
-        description="Only docs captured up to this date, that day included, or this date-time.",
+        description="Only docs captured up to this date, that whole UTC day included, or this "
+        "date-time.",
     )
     author: str | list[str] | None = Field(
         default=None,

@@ -409,6 +409,21 @@ def test_author_words_match_from_the_start_of_a_word(index: SearchIndex) -> None
     assert ids("team a70") == {"a70"}
 
 
+def test_a_bare_date_is_a_utc_day_and_an_offset_is_honoured(index: SearchIndex) -> None:
+    index.upsert_doc_sections("late", [Section(None, 0, [], "pricing")],
+                              DocInfo("late", captured_at="2026-12-01T03:00:00Z"))
+
+    def found(**kw) -> bool:
+        return bool(index.search("pricing", mode="any", filters=SearchFilters.build(**kw)))
+
+    assert found(since="2026-12-01")
+    assert not found(until="2026-11-30")
+    assert found(until="2026-12-01")
+    # Midnight in New York is 05:00 UTC, after the doc.
+    assert not found(since="2026-12-01T00:00:00-05:00")
+    assert found(until="2026-11-30T23:00:00-05:00")
+
+
 def test_one_per_doc_keeps_the_best_section_and_counts_the_rest(posts: SearchIndex) -> None:
     hits = posts.search("shrink", mode="any", one_per_doc=True)
     assert [(h.doc_id, h.matches) for h in hits] == [("old", 2)]
