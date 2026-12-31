@@ -22,6 +22,7 @@ _TEXT_KEYS = ("title", "source", "url", "type")
 # that reads as a date is used. `captured_at` and `captured` belong to the
 # store and are dropped either way; the others stay when they aren't used.
 _DATE_KEYS = ("captured_at", "captured", "created", "date")
+_LINK_RE = re.compile(r"^[a-z][a-z0-9+.-]*://\S", re.IGNORECASE)
 _WIKI_LINK_RE = re.compile(r"^\[\[([^\]|]+)(?:\|[^\]]*)?\]\]$")
 
 
@@ -45,7 +46,12 @@ def lift_front_matter(body: str, frontmatter: dict[str, Any]) -> tuple[str, dict
     author = _author(found.get("author"), raw.get("author"))
     if author is None and not _empty(found.get("author")):
         return body, frontmatter
-    source = text["source"] or text["url"]
+    # The source says which post this is, and a second doc with the same
+    # source is taken for the same post. Only a link can say that: a bare
+    # site name such as `source: x.com`, which web clippers write, is kept
+    # as `site` and the link in `url` is the source.
+    links = [v for v in (text["source"], text["url"]) if v and _LINK_RE.match(v)]
+    source = links[0] if links else None
     if not (text["title"] or source):
         return body, frontmatter
 
@@ -54,6 +60,8 @@ def lift_front_matter(body: str, frontmatter: dict[str, Any]) -> tuple[str, dict
     }
     if text["url"] and text["url"] != source:
         lifted["url"] = text["url"]
+    if text["source"] and text["source"] != source:
+        lifted["site"] = text["source"]
     used = {*_TEXT_KEYS, "author", "captured_at", "captured"}
     captured = None
     for key in _DATE_KEYS:
