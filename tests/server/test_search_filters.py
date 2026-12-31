@@ -83,7 +83,8 @@ def test_filters_that_the_docs_promise_are_applied(client: TestClient) -> None:
     assert set(_ids(data)) == {ids["bo"], ids["video"]}
     assert data["applied"] == {"since": "2026-12-01", "group_by": "doc",
                                "prefer_recent": False, "offset": 0}
-    assert _ids(_search(client, q="forecasts", since="2026-12-01", type="newsletter")) == [ids["bo"]]
+    newsletters = _search(client, q="forecasts", since="2026-12-01", type="newsletter", group_by="doc")
+    assert _ids(newsletters) == [ids["bo"]]
     assert set(_ids(_search(client, q="forecasts", until="2024-12-31", group_by="doc"))) == {
         ids["ada2024"], ids["ada2025"]}
 
@@ -116,6 +117,16 @@ def test_one_result_per_doc_described_well_enough_to_judge(client: TestClient) -
     assert "click.example.com" not in hit["snippet"]
 
 
+def test_a_section_page_is_not_filled_by_the_doc_whose_title_matches(client: TestClient) -> None:
+    """Clients that ask for sections (the Telegram bot, older MCP servers) see
+    every doc that mentions the word, not 19 sections of the one titled with it."""
+    many = "\n\n".join(f"## S{j}\n\nplain words {j}" for j in range(30))
+    titled = _add(client, "Zebra handbook", "Cy", "", "2026-12-11T00:00:00Z", many)
+    other = _add(client, "Other", "Dee", "", "2026-12-11T00:00:00Z", "## Animals\n\nI saw a zebra once.")
+    assert _ids(_search(client, q="zebra", limit=20)) == [other]
+    assert set(_ids(_search(client, q="zebra", group_by="doc"))) == {titled, other}
+
+
 def test_a_title_is_found_even_when_the_body_never_repeats_it(client: TestClient) -> None:
     ids = _seed(client)
     data = _search(client, q="my forecasts 2027", mode="keyword", group_by="doc")
@@ -137,6 +148,16 @@ def test_fts_query_that_does_not_parse_is_searched_as_words(client: TestClient) 
     assert _search(client, q="forecasts OR zeppelin", mode="fts")["meta"]["warnings"] == []
 
 
+def test_a_query_with_no_words_finds_nothing_rather_than_failing(client: TestClient) -> None:
+    _seed(client)
+    for mode in ("any", "keyword", "substring", "fts", "hybrid"):
+        data = _search(client, q="🚀 !!", mode=mode)
+        assert data["results"] == [], mode
+        assert any("no words to look for" in w for w in data["meta"]["warnings"]), mode
+    r = client.post("/vault/search", headers=HEAD, json={"q": "   "})
+    assert r.status_code == 400
+
+
 def test_pages_continue_without_repeats(client: TestClient) -> None:
     ids = _seed(client)
     first = _search(client, q="forecasts", limit=2, group_by="doc")
@@ -144,6 +165,36 @@ def test_pages_continue_without_repeats(client: TestClient) -> None:
     third = _search(client, q="forecasts", limit=2, offset=4, group_by="doc")
     assert sorted(_ids(first) + _ids(second) + _ids(third)) == sorted(ids.values())
     assert [first["has_more"], second["has_more"], third["has_more"]] == [True, True, False]
+
+
+def _long_docs(client: TestClient, docs: int, sections: int) -> set[str]:
+    def body(i: int) -> str:
+        return "\n\n".join(f"## Part {j}\n\nharbor crane log {i} {j}" for j in range(sections))
+
+    return {_add(client, f"Log {i}", "Ada", "", "2026-12-01T00:00:00Z", body(i)) for i in range(docs)}
+
+
+def test_one_result_per_doc_pages_through_docs_with_many_sections(client: TestClient) -> None:
+    """1,200 matching sections in 60 docs: every doc is reachable, one page
+    at a time, and has_more stays true until the last page."""
+    ids = _long_docs(client, 60, 20)
+    seen: list[str] = []
+    offset = 0
+    while True:
+        data = _search(client, q="harbor crane", group_by="doc", limit=25, offset=offset)
+        seen += _ids(data)
+        if not data["has_more"]:
+            break
+        offset += 25
+    assert sorted(seen) == sorted(ids)
+    assert {h["matches"] for h in data["results"]} == {20}
+
+
+def test_section_pages_reach_the_deepest_offset(client: TestClient) -> None:
+    _long_docs(client, 31, 20)  # 620 matching sections
+    deepest = _search(client, q="harbor crane", limit=100, offset=500)
+    assert len(deepest["results"]) == 100
+    assert deepest["has_more"] is True
 
 
 def test_prefer_recent_lifts_new_docs_among_equal_matches(client: TestClient) -> None:
@@ -223,3 +274,70 @@ def test_related_can_return_one_result_per_doc(vec_client: TestClient) -> None:
     got = _ids(r.json())
     assert sorted(got) == sorted(set(ids.values()) - {ids["bo"]})
     assert all(h["title"] and h["snippet"] for h in r.json()["results"])
+
+
+@needs_vec
+def test_nearest_docs_reads_on_until_it_has_enough_docs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two long docs fill every KNN cut; the short ones behind them still come back."""
+    from amperstand_core.search import Section, VectorIndex, vec_index
+
+    monkeypatch.setattr(vec_index, "_KNN_MAX", 8)
+    index = VectorIndex(tmp_path / "vec.db", dim=2)
+    for doc_id, offset in (("long1", 0.0), ("long2", 0.02)):
+        sections = [Section(title=f"s{j}", level=2, path=[doc_id, f"s{j}"], body="x") for j in range(10)]
+        index.upsert_doc_sections(doc_id, sections, [[1.0, offset + 0.001 * j] for j in range(10)])
+    for i in range(5):
+        index.upsert_doc_sections(
+            f"short{i}", [Section(title="s", level=2, path=[f"short{i}"], body="x")], [[1.0, 0.5 + i]]
+        )
+    docs = index.nearest_docs([1.0, 0.0], limit=7)
+    assert [h.doc_id for h in docs] == ["long1", "long2", *(f"short{i}" for i in range(5))]
+    assert docs[0].matches == 8
+    narrowed = index.nearest_docs([1.0, 0.0], limit=5, doc_ids=["short3", "long2", "short1"])
+    assert [h.doc_id for h in narrowed] == ["long2", "short1", "short3"]
+
+
+@needs_vec
+def test_hybrid_answers_a_query_with_no_words_from_vectors(vec_client: TestClient) -> None:
+    _seed(vec_client)
+    for path, body in (("/vault/search/hybrid", {}), ("/vault/search", {"mode": "hybrid"})):
+        data = _search(vec_client, path, q="🚀", **body)
+        assert data["results"], path
+        assert any("only the vector index" in w for w in data["meta"]["warnings"]), path
+
+
+def test_requests_during_the_first_build_wait_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refilling the keyword index after a schema change makes the first
+    build slow; requests arriving meanwhile must not each build (and load
+    an embedder) of their own."""
+    import threading
+    import time
+
+    from amperstand_core.search import SearchIndexer
+
+    monkeypatch.setenv("AMPERSTAND_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    store_factory.reset_store_cache()
+    builds: list[int] = []
+    real = SearchIndexer.bootstrap
+
+    def slow_bootstrap(self, force: bool = False) -> int:
+        builds.append(1)
+        time.sleep(0.3)
+        return real(self, force=force)
+
+    monkeypatch.setattr(SearchIndexer, "bootstrap", slow_bootstrap)
+    got: list[object] = []
+    threads = [threading.Thread(target=lambda: got.append(store_factory.get_indexers()))
+               for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    store_factory.reset_store_cache()
+    assert len(builds) == 1
+    assert len(got) == 4 and all(g is got[0] for g in got)

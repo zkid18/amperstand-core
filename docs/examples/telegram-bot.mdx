@@ -67,7 +67,7 @@ class VaultClient:
             json={"q": q, "limit": limit, "rerank": rerank},
         )
         r.raise_for_status()
-        return r.json()["items"]
+        return r.json()["results"]
 
     async def close(self) -> None:
         await self._client.aclose()

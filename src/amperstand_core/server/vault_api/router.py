@@ -13,15 +13,15 @@ from amperstand_core.embeddings import EmbeddingError
 from amperstand_core.search import (
     BaseReranker,
     IndexSignatureMismatch,
+    NoSearchableWords,
     RerankError,
     SearchError,
     SearchFilters,
     SearchIndexer,
     SearchResult,
     VectorIndexer,
-    best_per_doc,
 )
-from amperstand_core.search.rerank import section_body_lookup
+from amperstand_core.search.rerank import RerankCache, section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
 from amperstand_core.store.lift import lift_front_matter
 from amperstand_core.store import (
@@ -35,6 +35,8 @@ from amperstand_core.store import (
 from amperstand_core.server.vault_api.auth import require_api_key
 from amperstand_core.server.vault_api.schemas import (
     AssetResponse,
+    MAX_LIMIT,
+    MAX_OFFSET,
     AuthorsResponse,
     CreateDocRequest,
     DocMetaResponse,
@@ -167,10 +169,12 @@ def _make_body_lookup(store: MarkdownStore):
     return section_body_lookup(store)
 
 
-# Sections read from each index before results are grouped, fused and cut to a
-# page. The same depth for every page, so page 2 continues page 1. Reading is
-# cheap; snippets and reranking, which aren't, only touch what is returned.
-_POOL = 400
+# Results (sections, or docs with group_by=doc) read from each index before
+# they are fused and cut to a page: deep enough for the last page a request
+# can ask for, plus one to tell whether there is more. The same depth for
+# every page, so page 2 continues page 1. Reading is cheap; snippets and
+# reranking, which aren't, only touch what is returned.
+_POOL = MAX_OFFSET + MAX_LIMIT + 1
 
 # How far down the ranking a new doc can be and still be moved up by
 # prefer_recent. At 50, the newest doc can at most draw level with the best
@@ -178,6 +182,10 @@ _POOL = 400
 _RECENT_WINDOW = 50
 
 _RRF_K = 60
+
+# Each page of a reranked search reranks the same candidates; this keeps the
+# scores for a few minutes, so paging is fast and keeps one order.
+_rerank_cache = RerankCache(ttl_s=300.0)
 
 
 def _rrf_fuse(
@@ -250,8 +258,9 @@ def _vector_hits(
     doc_ids = indexer.index.matching_doc_ids(filters) if filters else None
     if doc_ids == []:
         return []
-    hits = vec.index.search(qvec, limit=_POOL, doc_ids=doc_ids)
-    return best_per_doc(hits) if by_doc else hits
+    if by_doc:
+        return vec.index.nearest_docs(qvec, limit=_POOL, doc_ids=doc_ids)
+    return vec.index.search(qvec, limit=_POOL, doc_ids=doc_ids)
 
 
 def _respond(
@@ -276,12 +285,36 @@ def _respond(
     )
 
 
+_NO_WORDS = "the query has no words to look for by keyword"
+
+
+def _fts_side(indexer: SearchIndexer, q: str, warnings: list[str], **kw) -> list[SearchResult]:
+    """The keyword half of a hybrid search: empty, with a warning, when the
+    query has no word to look for, so the vectors still answer it."""
+    try:
+        return indexer.index.search(q, mode="any", **kw)
+    except NoSearchableWords:
+        warnings.append(f"{_NO_WORDS}; only the vector index can match it")
+        return []
+
+
 def _keyword_hits(
     q: str, mode: str, indexer: SearchIndexer, meta: SearchMeta, **kw
 ) -> tuple[list[SearchResult], str]:
     """FTS hits and the mode that found them. `keyword` widens to any-word
     when nothing has every word; `fts` falls back to `keyword` on a query FTS5
-    can't parse. Both say so in `meta.warnings`."""
+    can't parse; a query with no word to look for finds nothing. Each says so
+    in `meta.warnings`."""
+    try:
+        return _keyword_hits_or_raise(q, mode, indexer, meta, **kw)
+    except NoSearchableWords:
+        meta.warnings.append(_NO_WORDS)
+        return [], mode
+
+
+def _keyword_hits_or_raise(
+    q: str, mode: str, indexer: SearchIndexer, meta: SearchMeta, **kw
+) -> tuple[list[SearchResult], str]:
     search_index = indexer.index
     if mode == "fts":
         try:
@@ -423,7 +456,6 @@ def search(
             qvec = _embed_query(v, payload.q)
             hits = _vector_hits(v, qvec, filters, indexer, by_doc=by_doc)
         elif mode == "hybrid":
-            hits = indexer.index.search(payload.q, mode="any", **kw)
             if vec is None:
                 # Legacy endpoint: hybrid degrades to FTS rather than 503-ing,
                 # but says so in meta (fallback="bm25"). The dedicated
@@ -432,7 +464,8 @@ def search(
                     None, "hybrid", fallback="bm25",
                     warnings=[f"vector index unavailable: {get_vec_unavailable_reason()}"],
                 )
-            else:
+            hits = _fts_side(indexer, payload.q, meta.warnings, **kw)
+            if vec is not None:
                 qvec = _embed_query(vec, payload.q)
                 vec_hits = _vector_hits(vec, qvec, filters, indexer, by_doc=by_doc)
                 hits = _rrf_fuse(hits, vec_hits, limit=_POOL, by_doc=by_doc)
@@ -556,9 +589,11 @@ def search_hybrid(
         )
     filters = _filters(payload)
     by_doc = payload.group_by == "doc"
+    warnings: list[str] = []
     try:
-        fts_hits = indexer.index.search(
-            payload.q, limit=_POOL, mode="any", filters=filters, one_per_doc=by_doc, snippets=False
+        fts_hits = _fts_side(
+            indexer, payload.q, warnings,
+            limit=_POOL, filters=filters, one_per_doc=by_doc, snippets=False,
         )
     except SearchError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -576,16 +611,18 @@ def search_hybrid(
             rerank_requested=use_rerank, rerank_applied=False,
             rerank_kind=reranker.kind,
             fallback="bm25",
-            warnings=[f"{detail.get('error')}: {detail.get('detail')}"],
+            warnings=[f"{detail.get('error')}: {detail.get('detail')}", *warnings],
         )
         return _respond(payload, fts_hits, meta, indexer)
     vec_hits = _vector_hits(v, qvec, filters, indexer, by_doc=by_doc)
     fused = _rrf_fuse(fts_hits, vec_hits, limit=_POOL, by_doc=by_doc)
 
     meta = _vec_meta(v, "hybrid", rerank_requested=use_rerank, rerank_kind=reranker.kind)
+    meta.warnings.extend(warnings)
     if use_rerank:
         try:
-            outcome = reranker.rerank(
+            outcome = _rerank_cache.rerank(
+                reranker,
                 payload.q,
                 fused,
                 body_lookup=_make_body_lookup(store),
@@ -636,10 +673,12 @@ def get_related(
             detail=f"doc {doc_id} has no vectors in the index "
                    f"(unknown id, or never embedded)",
         )
-    # Read deep enough that `limit` other results remain without the doc itself
-    hits = [h for h in v.index.search(centroid, limit=_POOL) if h.doc_id != doc_id]
+    # Read one more than asked for besides the doc itself, to tell whether there is more.
     if group_by == "doc":
-        hits = best_per_doc(hits)
+        hits = v.index.nearest_docs(centroid, limit=limit + 2)
+    else:
+        hits = v.index.search(centroid, limit=_POOL)
+    hits = [h for h in hits if h.doc_id != doc_id]
     page = indexer.index.add_snippets("", hits[:limit])
     return SearchResponse(results=_to_hits(page, indexer), has_more=len(hits) > limit,
                           applied={"group_by": group_by})

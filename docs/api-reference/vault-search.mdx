@@ -20,13 +20,15 @@ Three endpoints. Same input shape; different cost/quality trade-offs.
 | `offset` | int 0–500 | `0` | Results to skip, for the next page |
 | `since` | date or ISO date-time | (all) | Only docs captured on or after it |
 | `until` | date or ISO date-time | (all) | Only docs captured up to it; a date includes that whole day |
-| `author` | string or list | (all) | Author name, part of one, or sender address. Case and accents don't matter; a list matches any |
+| `author` | string or list | (all) | Author name or sender address. Each word matches the start of a word, so `ann` finds Ann but not Joanne. Case and accents don't matter; a list matches any |
 | `type` | string or list | (all) | Doc type: `newsletter`, `article`, `video`, ... |
 | `group_by` | `section` \| `doc` | `section` | `doc` gives one result per doc: its best section |
 | `prefer_recent` | bool | `false` | Newer docs move up among the best matches |
 | `rerank` | bool | `false` (hybrid only) | Re-score the top candidates |
 
-A newsletter counts as captured on the day it was sent, a feed item on the day it was published, anything else when it was saved. Filters apply before ranking, so a narrow filter still fills the page.
+Dates are UTC: `"since": "2026-12-01"` starts at midnight UTC, and `"until": "2026-12-31"` includes that whole UTC day. For another time zone, give a date-time with its offset, such as `2026-12-01T00:00:00-05:00`.
+
+A newsletter counts as captured when it was sent, a feed item when it was published, anything else when it was saved. Some newsletters are stored with the sender's local time marked as UTC; near midnight, a date filter can put one of them on the neighbouring day. Filters apply before ranking: a narrow filter fills the page whenever enough docs match it.
 
 ## Response (all three)
 
@@ -53,7 +55,7 @@ A newsletter counts as captured on the day it was sent, a feed item on the day i
 }
 ```
 
-Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer: servers older than this ignore fields they don't know, so check it before trusting a filter. `meta.warnings` says when a query was answered in another way than asked.
+Lower `score` is better; scores compare only within one response. `matches` counts the doc's matching sections when `group_by` is `doc`. `applied` repeats the options that shaped the answer. A server ignores request fields it doesn't know, so check `applied` before trusting a filter. `meta.warnings` says when a query was answered in another way than asked. A query with no word to look for, such as only emoji, finds nothing by keyword; `hybrid` answers it from vectors alone.
 
 ## POST /vault/search
 
@@ -76,7 +78,7 @@ curl -X POST http://localhost:8765/vault/search \
 | `substring` | Every word must match, with no operators |
 | `semantic`, `hybrid` | Same as the endpoints below |
 
-Titles and authors are searched along with the text. English words match their other forms (`prediction` finds `predictions`). Link addresses are not searched.
+With `group_by: "doc"`, a doc's title and author are searched along with its text; with `section`, each section matches on its own heading and text. English words match their other forms (`prediction` finds `predictions`). Link addresses are not searched.
 
 ## POST /vault/search/semantic
 
@@ -91,11 +93,7 @@ curl -X POST http://localhost:8765/vault/search/semantic \
 
 Embeddings are generated at capture time via OpenAI (`text-embedding-3-small`, 1536d → stored as 512d). The server reads `OPENAI_API_KEY` from its env — without it, this endpoint returns `503: semantic search disabled`. See [Configuration](/configuration) for the full env-var reference and [Embedding setup](/quickstart#3-set-up-embeddings) for the install flow.
 
-To backfill embeddings on docs captured before `OPENAI_API_KEY` was set:
-
-```bash
-amperstand-admin vec_rebuild
-```
+Docs without vectors, or whose sections differ from the ones embedded, get them from `amperstand-admin vec-rebuild`; see [Admin CLI](/admin-cli).
 
 ## POST /vault/search/hybrid
 
@@ -108,7 +106,7 @@ curl -X POST http://localhost:8765/vault/search/hybrid \
     -d '{"q":"that post about why chips take so long", "rerank":true, "limit":10}'
 ```
 
-Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports.
+Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports. The server keeps a rerank for five minutes, so the next page of the same query (another `offset`) neither waits for the reranker again nor changes order; a new doc that reaches the reranked candidates starts a new rerank.
 
 <Note>
 Rerank runs on the server's configured provider; see [Rerank providers](/rerank). When no provider is usable, `"rerank": true` requests get a `503` naming the reason; send `"rerank": false` for the fused results.

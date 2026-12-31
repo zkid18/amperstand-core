@@ -80,10 +80,27 @@ def run(config: AdminConfig, *, force: bool = False, dry_run: bool = False) -> N
         )
 
     if dry_run:
-        # Just count work to be done.
-        total = sum(1 for _ in store.iter_all())
-        action = "would reset the index and re-embed" if (force or vec_index.mismatch) else "would scan"
-        print(f"{action} {total} docs with {sig}")
+        if force or vec_index.mismatch:
+            total = sum(1 for _ in store.iter_all())
+            print(f"would reset the index and re-embed {total} docs with {sig}")
+            return
+        # Count the docs whose sections differ from what is embedded: the
+        # ones a run without --force embeds. Nothing is embedded here.
+        todo = unchanged = sections_todo = 0
+        for meta in store.iter_all():
+            try:
+                doc = store.get(meta.id)
+            except Exception:
+                continue
+            sections = parse_sections(doc.body, doc.meta.title)
+            existing = vec_index.existing_section_hashes(meta.id)
+            if sections and {hash_section(s) for s in sections} == existing and existing:
+                unchanged += 1
+            elif sections:
+                todo += 1
+                sections_todo += len(sections)
+        print(f"would embed {todo} docs ({sections_todo} sections) with {sig}; "
+              f"{unchanged} unchanged")
         return
 
     indexer = VectorIndexer(store=store, index=vec_index, embedder=embedder)

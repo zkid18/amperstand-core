@@ -22,8 +22,8 @@ curl -H "Authorization: Bearer $KEY" \
 | `order` | `updated` \| `captured` | `updated` | Newest first by this date |
 | `cursor` | string | — | `next_cursor` of the previous page |
 | `since` | ISO timestamp | (all time) | Only docs changed at or after it, whatever `order` is |
-| `captured_since`, `captured_until` | date or ISO timestamp | (all time) | Only docs captured in this range; an end date includes that whole day |
-| `author` | string, repeatable | (all) | Author name, part of one, or sender address |
+| `captured_since`, `captured_until` | date or ISO timestamp | (all time) | Only docs captured in this range; dates work as in [search](/api-reference/vault-search) |
+| `author` | string, repeatable | (all) | Author name or sender address, matched as in [search](/api-reference/vault-search) |
 | `type` | string, repeatable | (all) | Doc type: `article`, `newsletter`, `video`, ... |
 
 ### Response

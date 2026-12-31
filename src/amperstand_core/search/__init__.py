@@ -1,6 +1,6 @@
 """Search module — section-aware FTS5 + vector indices over the markdown vault."""
 
-from amperstand_core.search.errors import SearchError
+from amperstand_core.search.errors import NoSearchableWords, SearchError
 from amperstand_core.search.filters import DocInfo, SearchFilters
 from amperstand_core.search.index import SearchIndex, best_per_doc
 from amperstand_core.search.indexer import SearchIndexer
@@ -25,6 +25,7 @@ __all__ = [
     "SearchIndexer",
     "SearchResult",
     "Section",
+    "NoSearchableWords",
     "SearchError",
     "BaseReranker",
     "RerankError",

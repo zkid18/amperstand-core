@@ -1,11 +1,17 @@
 """Force a full FTS5 search index rebuild from the markdown vault on disk.
 
-Runs on the droplet against the same data dir the server uses. Safe to run
-while the server is up — SQLite WAL mode handles concurrent reads.
+Runs on the droplet against the same data dir the server uses. Without
+--reset it rewrites every doc in place, which is safe while the server is
+up (SQLite WAL mode handles concurrent reads).
+
+An index from another schema version is emptied when it is opened, and
+this then refills it: run it after pulling a version that changes the
+schema and before restarting the server, so the server starts on a full
+index instead of refilling it on its first request.
 
 Usage:
     sudo -u amperstand /opt/amperstand/venv/bin/python3 \
-        /opt/amperstand/amperstand-server/scripts/reindex_search.py \
+        /opt/amperstand/amperstand-core/scripts/reindex_search.py \
         --root /var/lib/amperstand/vault
 """
 

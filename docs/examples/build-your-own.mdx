@@ -36,7 +36,7 @@ class Vault:
             "/vault/search/hybrid",
             json={"q": q, "limit": limit, "rerank": True},
         )
-        return r.json()["items"]
+        return r.json()["results"]
 
 # Usage
 vault = Vault(os.environ["AMPERSTAND_BASE_URL"], os.environ["AMPERSTAND_API_KEY"])

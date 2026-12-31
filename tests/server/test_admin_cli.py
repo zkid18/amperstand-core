@@ -229,7 +229,7 @@ def test_vec_rebuild_any_provider_and_signature_guard(
 
     r = runner.invoke(app, ["vec-rebuild", "--env-file", env_file, "--dry-run"])
     assert r.exit_code == 0, r.stdout
-    assert "provider=fake" in r.stdout and "would scan 2 docs" in r.stdout
+    assert "provider=fake" in r.stdout and "would embed 2 docs (4 sections)" in r.stdout
     assert not emb.calls
 
     r = runner.invoke(app, ["vec-rebuild", "--env-file", env_file])
@@ -242,6 +242,8 @@ def test_vec_rebuild_any_provider_and_signature_guard(
 
     # Incremental: nothing changed → nothing re-embedded.
     emb.calls.clear()
+    r = runner.invoke(app, ["vec-rebuild", "--env-file", env_file, "--dry-run"])
+    assert "would embed 0 docs (0 sections)" in r.stdout and "2 unchanged" in r.stdout
     r = runner.invoke(app, ["vec-rebuild", "--env-file", env_file])
     assert r.exit_code == 0 and "skipped_unchanged=2" in r.stdout and not emb.calls
 
@@ -262,3 +264,40 @@ def test_vec_rebuild_any_provider_and_signature_guard(
     idx = VectorIndex(vault / ".store" / "vec.db", signature=EmbedSignature("fake", "other-model", 8))
     assert idx.count() == 4 and idx.mismatch is None
     idx.close()
+
+
+def test_vec_rebuild_re_embeds_only_docs_whose_sections_changed(
+    runner: CliRunner, vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vectors embedded before the parser dropped front matter inside a body
+    carry section paths the keyword index no longer has. A run without
+    --force finds those docs by their section hashes and re-embeds only them."""
+    _needs_vec()
+    from amperstand_core.embeddings import EmbedSignature
+    from amperstand_core.search import Section, VectorIndex, parse_sections
+
+    env_file = str(vault.parent / "missing.env")
+    emb = _fake_provider_env(monkeypatch)
+    assert runner.invoke(app, ["vec-rebuild", "--env-file", env_file]).exit_code == 0
+    clip = MarkdownStore(vault).create(
+        "---\ntitle: Clip\nauthor: Cleo\n---\n\n# Clip\n\nclipped text\n", {"title": "Clip"})
+    sig = EmbedSignature("fake", "fake-model", 8)
+    idx = VectorIndex(vault / ".store" / "vec.db", signature=sig)
+    # As the old parser saw it: the closing --- made the last key a heading.
+    stale = [Section(None, 0, ["Clip"], "---\ntitle: Clip"),
+             Section("author: Cleo", 2, ["Clip", "author: Cleo"], ""),
+             Section("Clip", 1, ["Clip", "Clip"], "clipped text")]
+    idx.upsert_doc_sections(clip.meta.id, stale, [[1.0] + [0.0] * 7] * 3)
+    idx.close()
+
+    emb.calls.clear()
+    r = runner.invoke(app, ["vec-rebuild", "--env-file", env_file, "--dry-run"])
+    assert "would embed 1 docs" in r.stdout and "2 unchanged" in r.stdout
+    r = runner.invoke(app, ["vec-rebuild", "--env-file", env_file])
+    assert r.exit_code == 0 and "skipped_unchanged=2" in r.stdout
+    assert len(emb.calls) == 1
+    idx = VectorIndex(vault / ".store" / "vec.db", signature=sig)
+    paths = {tuple(h.section_path) for h in idx.search([1.0] + [0.0] * 7, limit=20)
+             if h.doc_id == clip.meta.id}
+    idx.close()
+    assert paths == {tuple(s.path) for s in parse_sections(clip.body, "Clip")}

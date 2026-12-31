@@ -66,33 +66,42 @@ class ListResponse(BaseModel):
     next_cursor: str | None = None
 
 
+# The deepest result a search can page to is MAX_OFFSET + MAX_LIMIT.
+MAX_LIMIT = 100
+MAX_OFFSET = 500
+
+
 class SearchOptions(BaseModel):
     """What every search endpoint accepts besides the query itself."""
 
     q: str
-    limit: int = Field(default=20, ge=1, le=100)
-    offset: int = Field(default=0, ge=0, le=500, description="Results to skip, for the next page.")
+    limit: int = Field(default=20, ge=1, le=MAX_LIMIT)
+    offset: int = Field(
+        default=0, ge=0, le=MAX_OFFSET, description="Results to skip, for the next page."
+    )
     since: str | None = Field(
         default=None,
-        description="Only docs captured on or after this date (YYYY-MM-DD) or ISO 8601 date-time. "
-        "A newsletter counts from the day it was sent.",
+        description="Only docs captured on or after this date (YYYY-MM-DD, from midnight UTC) or "
+        "ISO 8601 date-time. A newsletter counts from when it was sent.",
     )
     until: str | None = Field(
         default=None,
-        description="Only docs captured up to this date, that day included, or this date-time.",
+        description="Only docs captured up to this date, that whole UTC day included, or this "
+        "date-time.",
     )
     author: str | list[str] | None = Field(
         default=None,
-        description="Author name, part of one, or sender address. Case and accents don't matter. "
-        "A list matches any of its names.",
+        description="Author name or sender address. Each word matches the start of a word "
+        "('ann' finds Ann, not Joanne). Case and accents don't matter. A list matches any of its names.",
     )
     type: str | list[str] | None = Field(
         default=None, description="Doc type, e.g. newsletter, article, video. A list matches any."
     )
     group_by: Literal["section", "doc"] = Field(
         default="section",
-        description="'section': a doc can fill several results. 'doc': one result per doc, its "
-        "best section, with `matches` saying how many of its sections matched.",
+        description="'section': each section is a result, matched on its own heading and text. "
+        "'doc': one result per doc, its best section, with the doc's title and author searched "
+        "too and `matches` saying how many of its sections matched.",
     )
     prefer_recent: bool = Field(
         default=False,

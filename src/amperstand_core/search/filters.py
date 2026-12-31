@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 from amperstand_core.search.errors import SearchError
-from amperstand_core.search.text import first_line, fold, split_front_matter
+from amperstand_core.search.text import first_line, query_words, split_front_matter
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,8 @@ class DocInfo:
     """UTC, `YYYY-MM-DDTHH:MM:SSZ`, so text order is time order."""
 
     author_key: str = ""
-    """Folded author name plus sender address: what the author filter matches."""
+    """The words of the author name and sender address, folded and joined
+    by spaces: what the author filter matches."""
 
     @classmethod
     def from_doc(cls, meta: Any, body: str) -> DocInfo:
@@ -45,7 +46,7 @@ class DocInfo:
             type=_text(meta.content_type) or _text(inner.get("type")),
             source=_text(meta.source) or _text(inner.get("url")) or _text(inner.get("source")),
             captured_at=_utc(meta.captured_at),
-            author_key=fold(" ".join(filter(None, [author, sender]))),
+            author_key=" ".join(query_words(" ".join(filter(None, [author, sender])))),
         )
 
 
@@ -60,7 +61,8 @@ class SearchFilters:
     """Captured strictly before this instant."""
 
     authors: tuple[str, ...] = ()
-    """Any of these. Each is a name, part of one, or a sender address."""
+    """Any of these. Each is a name, part of one, or a sender address; every
+    word in it must start a word of the author or address."""
 
     types: tuple[str, ...] = ()
 
@@ -98,11 +100,13 @@ class SearchFilters:
             params.extend(t.lower() for t in self.types)
         names: list[str] = []
         for name in self.authors:
-            words = fold(name).split()
+            words = query_words(name)
             if not words:
                 continue
-            names.append("(" + " AND ".join(["instr(author_key, ?) > 0"] * len(words)) + ")")
-            params.extend(words)
+            # `ann` finds Ann and Annika, not Joanne.
+            clause = "instr(' ' || author_key, ?) > 0"
+            names.append("(" + " AND ".join([clause] * len(words)) + ")")
+            params.extend(f" {w}" for w in words)
         if names:
             clauses.append("(" + " OR ".join(names) + ")")
         return " AND ".join(clauses) or "1", params

@@ -398,6 +398,10 @@ class MarkdownStore:
             next_cursor = base64.urlsafe_b64encode(raw).decode("ascii")
         return ListPage(items=page_items, next_cursor=next_cursor)
 
+    def newest_by_type(self) -> list[tuple[str | None, int, str]]:
+        """(type, number of docs, newest captured_at) for every doc type."""
+        return self._meta_index.newest_by_type()
+
     def find_by_source(self, source: str) -> DocMeta | None:
         """Return DocMeta for the first doc with this source URL, or None.
 

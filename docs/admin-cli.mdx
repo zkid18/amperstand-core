@@ -93,9 +93,9 @@ Some clients used to post a whole markdown file as the body. Those docs have no 
 ### `vec-rebuild` — backfill embeddings
 
 ```bash
-amperstand-admin vec-rebuild              # backfill only un-embedded docs
+amperstand-admin vec-rebuild              # embed docs without vectors or with changed sections
 amperstand-admin vec-rebuild --force      # drop and re-embed everything
-amperstand-admin vec-rebuild --dry-run    # show what would be embedded; no API calls
+amperstand-admin vec-rebuild --dry-run    # count the docs a run would embed; embeds nothing
 ```
 
 Requires `OPENAI_API_KEY` to be set in the env file. Costs ~$0.02 per 1,000 docs at `text-embedding-3-small` rates.
@@ -141,6 +141,50 @@ amperstand-admin feeds-sync --base-url http://127.0.0.1:9000   # if you've recon
 ```
 
 You'd typically only run this by hand if you want to kick a sync between the cron's scheduled runs.
+
+### `mail-add` and `mail-remove` — mail accounts to watch
+
+```bash
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-add
+# asks for the IMAP server, address and app password, and tries them before saving
+sudo systemctl restart amperstand-email-watch
+```
+
+Run `mail-add` again with the same address to change its password. Accounts live in `~amperstand/.amperstand/config.json`, readable only by the service user. The watcher itself is `amperstand-admin mail-watch`, run by `amperstand-email-watch.service`.
+
+### `mail-status` — is every mailbox still delivering?
+
+```bash
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-status
+# personal (INBOX on imap.mail.example): ok
+#   last check    2026-01-05T09:00:12Z
+#   newest mail   2026-01-05T08:41:00Z
+#   last saved    2026-01-05T08:41:03Z
+```
+
+- `ok`: checked in the last half hour, and mail is arriving.
+- `quiet`: checked, but no mail of any kind for two days.
+- `failing`: the last attempt ended in the error shown. The watcher keeps trying.
+- `stopped`: nothing has checked it for half an hour.
+
+`GET /sync/status` returns the same for mailboxes, plus RSS feeds and the newest document of each type.
+
+Mail the watcher could not save shows under `not saved`:
+
+- While the vault server is down or refuses the API key, the watcher waits and starts again from the same mail. Nothing is skipped.
+- If the server times out, drops the connection or answers with another 5xx error, that mail waits 5 minutes, then twice as long after each further failure, up to 6 hours. The other mail goes on. Such a mail is never given up.
+- Any other error is tried again on the next four checks. After that the mail is given up. `given up` lists the latest of them with UID, send date and error, followed by the `mail-resync` command that tries them again.
+
+### `mail-resync` — go back and pick up missed mail
+
+```bash
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-resync --since 2026-01-01                     # every mailbox
+sudo -H -u amperstand /opt/amperstand/venv/bin/amperstand-admin mail-resync --since 2026-01-01 --account personal  # one of them
+```
+
+`--account` takes the name `mail-status` shows. A mailbox can be resynced once the watcher has checked it.
+
+The running watcher picks the request up on its next check and goes through all mail since that date, read or unread. Mail that is already in the vault is recognised and not saved twice.
 
 ### `classifier` — retrain the newsletter filter
 

@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from amperstand_core.search.errors import SearchError
+from amperstand_core.search.errors import NoSearchableWords, SearchError
 from amperstand_core.search.filters import DocInfo, SearchFilters
 from amperstand_core.search.models import Section, SearchResult
 from amperstand_core.search.text import best_passage, query_words, searchable_text
@@ -21,12 +21,17 @@ from amperstand_core.search.text import best_passage, query_words, searchable_te
 # the markdown files on its next start.
 SCHEMA_VERSION = 2
 
-_INIT_SQL = """
+_META_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
+)
+"""
 
+# Everything but meta, which says which version they are.
+_TABLES = ("sections", "doc_sections", "doc_info")
+
+_INIT_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5(
     doc_id        UNINDEXED,
     section_path  UNINDEXED,
@@ -74,19 +79,50 @@ class SearchIndex:
         self._init_schema()
 
     def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.executescript(_INIT_SQL)
-            existing = self._conn.execute(
-                "SELECT value FROM meta WHERE key='schema_version'"
-            ).fetchone()
-            if existing is None:
-                self._conn.execute(
-                    "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
-            elif int(existing[0]) != SCHEMA_VERSION:
-                # Version mismatch — drop and rebuild on next bootstrap.
-                self.reset()
+        """Create the tables, or empty an index from another version for a
+        rebuild.
+
+        The version check and the upgrade run in one write transaction: when
+        the server and the vault watcher open an old index at the same moment,
+        the second waits and then finds it upgraded, rather than emptying it
+        again while the first refills it.
+        """
+        conn = self._conn
+        if self._is_current():
+            return  # the common open: nothing to write, so no write lock
+        previous, conn.isolation_level = conn.isolation_level, None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(_META_SQL)
+                existing = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()
+                emptied = existing is not None and int(existing[0]) != SCHEMA_VERSION
+                if emptied:
+                    for table in _TABLES:
+                        conn.execute(f"DROP TABLE IF EXISTS {table}")
+                    existing = None
+                for statement in _INIT_SQL.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                if emptied:
+                    # A doc saved before the refill runs makes the index
+                    # non-empty; this says it still needs every other doc.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES('needs_refill', '1')"
+                    )
+                if existing is None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.isolation_level = previous
 
     # ── writes ──────────────────────────────────────────────────────
 
@@ -159,8 +195,9 @@ class SearchIndex:
         snippets: bool = True,
     ) -> list[SearchResult]:
         """Best-matching sections, or with `one_per_doc` the best section of
-        each doc. `limit` counts sections read, so with `one_per_doc` ask for
-        a deep pool and cut the page afterwards.
+        each doc. `limit` counts what is returned: sections, or docs with
+        `one_per_doc`, each with `matches` set to its number of matching
+        sections.
 
         `snippets=False` skips the slow part; `add_snippets` fills them in for
         the hits that are actually shown.
@@ -173,28 +210,42 @@ class SearchIndex:
             raise SearchError("limit out of range (1..1000)")
 
         match_query = _build_match(query, mode)
+        if not one_per_doc:
+            # The doc title and author are on every section of a doc. Where
+            # each section is a result of its own, matching them would let
+            # one doc fill the page, so only the section's heading and text
+            # count.
+            match_query = f"{{section_title section_body}} : ({match_query})"
         # bm25 weights are positional, one per column INCLUDING UNINDEXED
         # ones (their weight is ignored but the slot is needed): doc_id,
         # section_path, section_title, section_body, content_hash, doc_title,
         # author. A heading hit counts 5x so that an essay titled "how to make
-        # wealth" beats an email that repeats the words. The doc title is on
-        # every section of the doc: strong when each doc gets one result, weak
-        # otherwise, or one well-titled doc would fill the page.
-        title_weight = 3.0 if one_per_doc else 0.5
+        # wealth" beats an email that repeats the words.
         condition, params = "", []
         if filters:
             where, params = filters.where()
             condition = f"AND doc_id IN (SELECT doc_id FROM doc_info WHERE {where}) "
+        matching = (
+            "SELECT rowid AS rid, doc_id, section_path, section_title, "
+            "       bm25(sections, 0.0, 0.0, 5.0, 1.0, 0.0, 3.0, 2.0) AS score "
+            "FROM sections "
+            f"WHERE sections MATCH ? {condition}"
+        )
+        if one_per_doc:
+            # Group before the LIMIT, so `limit` docs come back however many
+            # sections each one has. bm25() only works in the FTS query
+            # itself, hence the materialized CTE.
+            sql = (
+                f"WITH hits AS MATERIALIZED ({matching}) "
+                "SELECT rid, doc_id, section_path, section_title, score, n FROM ("
+                "  SELECT *, row_number() OVER (PARTITION BY doc_id ORDER BY score, rid) AS rn,"
+                "         count(*) OVER (PARTITION BY doc_id) AS n FROM hits"
+                ") WHERE rn = 1 ORDER BY score, rid LIMIT ?"
+            )
+        else:
+            sql = f"{matching}ORDER BY score, rid LIMIT ?"
         try:
-            rows = self._conn.execute(
-                "SELECT rowid, doc_id, section_path, section_title, "
-                f"       bm25(sections, 0.0, 0.0, 5.0, 1.0, 0.0, {title_weight}, 2.0) AS score "
-                "FROM sections "
-                f"WHERE sections MATCH ? {condition}"
-                "ORDER BY score "
-                "LIMIT ?",
-                (match_query, *params, limit),
-            ).fetchall()
+            rows = self._conn.execute(sql, (match_query, *params, limit)).fetchall()
         except sqlite3.OperationalError as exc:
             raise SearchError(f"invalid query: {exc}") from exc
 
@@ -205,12 +256,11 @@ class SearchIndex:
                 section_path=_load_path(path_json),
                 snippet="",
                 score=float(score),
+                matches=n[0] if n else 1,
                 rowid=rowid,
             )
-            for rowid, doc_id, path_json, title, score in rows
+            for rowid, doc_id, path_json, title, score, *n in rows
         ]
-        if one_per_doc:
-            results = best_per_doc(results)
         return self.add_snippets(query, results, mode=mode) if snippets else results
 
     def add_snippets(
@@ -285,18 +335,38 @@ class SearchIndex:
         row = self._conn.execute("SELECT COUNT(*) FROM doc_sections").fetchone()
         return (row[0] if row else 0) == 0
 
+    def needs_refill(self) -> bool:
+        """True from emptying an index of another version until a full
+        refill finishes."""
+        return self._conn.execute(
+            "SELECT 1 FROM meta WHERE key='needs_refill'"
+        ).fetchone() is not None
+
+    def mark_refilled(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM meta WHERE key='needs_refill'")
+
     def schema_version(self) -> int:
         row = self._conn.execute(
             "SELECT value FROM meta WHERE key='schema_version'"
         ).fetchone()
         return int(row[0]) if row else 0
 
+    def _is_current(self) -> bool:
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key='schema_version'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False  # no meta table: a new file
+        present = {name for (name,) in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN (?, ?, ?)", _TABLES)}
+        return row is not None and int(row[0]) == SCHEMA_VERSION and present == set(_TABLES)
+
     def reset(self) -> None:
         with self._conn:
-            self._conn.execute("DROP TABLE IF EXISTS sections")
-            self._conn.execute("DROP TABLE IF EXISTS doc_sections")
-            self._conn.execute("DROP TABLE IF EXISTS doc_info")
-            self._conn.execute("DROP TABLE IF EXISTS meta")
+            for table in (*_TABLES, "meta"):
+                self._conn.execute(f"DROP TABLE IF EXISTS {table}")
         self._init_schema()
 
     def close(self) -> None:
@@ -368,7 +438,7 @@ def _build_match(query: str, mode: str) -> str:
     # word of its own.
     terms = [q for t in re.split(r"[\s\-‐-―]+", query) if (q := _quote(t))]
     if not terms:
-        raise SearchError("query has no usable tokens")
+        raise NoSearchableWords("query has no usable tokens")
     if mode == "any":
         # OR-join every non-stopword token; bm25 ranks. Stopwords are only
         # dropped when something else is left.
@@ -402,7 +472,7 @@ def _keyword_match(query: str) -> str:
             groups[-1].append(term)
         join_next = False
     if not groups[0]:
-        raise SearchError("query has no words to look for")
+        raise NoSearchableWords("query has no words to look for")
     match = " AND ".join(g[0] if len(g) == 1 else f"({' OR '.join(g)})" for g in groups)
     return f"({match}) NOT ({' OR '.join(excluded)})" if excluded else match
 
