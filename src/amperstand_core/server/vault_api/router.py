@@ -21,7 +21,7 @@ from amperstand_core.search import (
     SearchResult,
     VectorIndexer,
 )
-from amperstand_core.search.rerank import section_body_lookup
+from amperstand_core.search.rerank import RerankCache, section_body_lookup
 from amperstand_core.classifier_feedback import record_delete_as_skip
 from amperstand_core.store import (
     Conflict,
@@ -181,6 +181,10 @@ _POOL = MAX_OFFSET + MAX_LIMIT + 1
 _RECENT_WINDOW = 50
 
 _RRF_K = 60
+
+# Each page of a reranked search reranks the same candidates; this keeps the
+# scores for a few minutes, so paging is fast and keeps one order.
+_rerank_cache = RerankCache(ttl_s=300.0)
 
 
 def _rrf_fuse(
@@ -616,7 +620,8 @@ def search_hybrid(
     meta.warnings.extend(warnings)
     if use_rerank:
         try:
-            outcome = reranker.rerank(
+            outcome = _rerank_cache.rerank(
+                reranker,
                 payload.q,
                 fused,
                 body_lookup=_make_body_lookup(store),

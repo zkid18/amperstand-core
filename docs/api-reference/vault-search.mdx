@@ -108,7 +108,7 @@ curl -X POST http://localhost:8765/vault/search/hybrid \
     -d '{"q":"that post about why chips take so long", "rerank":true, "limit":10}'
 ```
 
-Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports.
+Without `rerank`, returns in ~100ms. Rerank adds the provider's response time, which `amperstand-admin rerank-check` reports. The server keeps a rerank for five minutes, so the next page of the same query (another `offset`) neither waits for the reranker again nor changes order; a new doc that reaches the reranked candidates starts a new rerank.
 
 <Note>
 Rerank runs on the server's configured provider; see [Rerank providers](/rerank). When no provider is usable, `"rerank": true` requests get a `503` naming the reason; send `"rerank": false` for the fused results.

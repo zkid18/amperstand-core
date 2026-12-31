@@ -13,6 +13,7 @@ from amperstand_core.search.rerank import (
     HTTPCrossEncoderReranker,
     LLMReranker,
     NoReranker,
+    RerankCache,
     RerankError,
     build_reranker_from_env,
     rerank_config_from_env,
@@ -109,6 +110,40 @@ def test_only_the_top_max_candidates_are_scored() -> None:
     assert looked == ["d0", "d1"]  # bodies are read for the head only
     # reranked head first, then the tail in fused order
     assert [r.doc_id for r in out.results] == ["d1", "d0", "d2", "d3"]
+
+
+def test_rerank_cache_reuses_scores_for_the_next_page() -> None:
+    now = [0.0]
+    replies = [[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}]]
+    t, seen = _transport(lambda r, b: httpx.Response(200, json=replies[0]))
+    rr = HTTPCrossEncoderReranker(provider="tei", base_url="http://h", transport=t, max_candidates=2)
+    cache = RerankCache(ttl_s=60, clock=lambda: now[0])
+
+    first = cache.rerank(rr, "q", _cands(5), _lookup, limit=5)
+    # The grader would now order the head differently; the cache keeps one order.
+    replies[0] = [{"index": 0, "score": 0.9}, {"index": 1, "score": 0.1}]
+    tail_changed = _cands(5)[:4]
+    second = cache.rerank(rr, "q", tail_changed, _lookup, limit=5)
+    assert len(seen) == 1
+    assert [r.doc_id for r in first.results] == ["d1", "d0", "d2", "d3", "d4"]
+    assert [r.doc_id for r in second.results] == ["d1", "d0", "d2", "d3"]
+    assert second.applied and second.pool == 2
+
+    cache.rerank(rr, "another query", _cands(5), _lookup, limit=5)
+    cache.rerank(rr, "q", list(reversed(_cands(5))), _lookup, limit=5)  # new head
+    assert len(seen) == 3
+    now[0] = 61
+    assert [r.doc_id for r in cache.rerank(rr, "q", _cands(5), _lookup).results][:2] == ["d0", "d1"]
+    assert len(seen) == 4
+
+
+def test_rerank_cache_does_not_keep_a_failure() -> None:
+    t, seen = _transport(lambda r, b: httpx.Response(502, text="bad gateway"))
+    rr = HTTPCrossEncoderReranker(provider="tei", base_url="http://h", transport=t)
+    cache = RerankCache()
+    assert not cache.rerank(rr, "q", _cands(), _lookup).applied
+    assert not cache.rerank(rr, "q", _cands(), _lookup).applied
+    assert len(seen) == 2
 
 
 def test_soft_failure_returns_fused_order_and_flags_it() -> None:

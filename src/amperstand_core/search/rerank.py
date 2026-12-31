@@ -44,7 +44,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Sequence
 
@@ -210,6 +212,56 @@ def _apply_scores(
         replace(c, score=-scores.get(i, 0.0))
         for i, c in indexed[:limit]
     ]
+
+
+class RerankCache:
+    """Recent rerank results, so the next page of a reranked search does not
+    rerank again: that costs seconds, and an LLM grader can order the same
+    candidates differently each time, which would repeat or skip results
+    between pages.
+
+    A result is reused while the query and the candidates sent to the
+    reranker are the same; a new doc that reaches them means a new rerank.
+    The unscored tail always comes from the current candidates.
+    """
+
+    def __init__(self, *, ttl_s: float = 300.0, size: int = 32,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl_s = ttl_s
+        self.size = size
+        self._clock = clock
+        self._entries: OrderedDict[tuple, tuple[float, RerankOutcome]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def rerank(
+        self,
+        reranker: BaseReranker,
+        query: str,
+        candidates: Sequence[SearchResult],
+        body_lookup: BodyLookup,
+        *,
+        limit: int = 10,
+    ) -> RerankOutcome:
+        candidates = list(candidates)
+        head = candidates[: reranker.max_candidates]
+        key = (id(reranker), reranker.kind, reranker.provider, query,
+               tuple((c.doc_id, tuple(c.section_path)) for c in head))
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and now - entry[0] < self.ttl_s:
+                self._entries.move_to_end(key)
+                cached = entry[1]
+                results = cached.results[: cached.pool] + candidates[cached.pool:]
+                return replace(cached, results=results[:limit])
+        outcome = reranker.rerank(query, candidates, body_lookup, limit=limit)
+        if outcome.applied and len(outcome.results) >= outcome.pool:
+            with self._lock:
+                self._entries[key] = (now, outcome)
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.size:
+                    self._entries.popitem(last=False)
+        return outcome
 
 
 def section_body_lookup(store: Any) -> BodyLookup:
