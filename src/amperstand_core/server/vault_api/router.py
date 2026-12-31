@@ -706,13 +706,9 @@ def upsert_doc(
     store: Annotated[MarkdownStore, Depends(_store_dep)],
     if_match: str | None = Header(default=None, alias="If-Match"),
 ) -> DocResponse:
+    body, fields = lift_front_matter(payload.body, payload.frontmatter or {})
     try:
-        doc = store.upsert(
-            doc_id,
-            payload.body,
-            payload.frontmatter,
-            if_match=if_match,
-        )
+        doc = store.upsert(doc_id, body, fields, if_match=if_match)
     except Conflict as exc:
         raise HTTPException(status_code=412, detail=str(exc))
     except StoreError as exc:

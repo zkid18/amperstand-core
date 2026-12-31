@@ -58,7 +58,7 @@ def repair_metadata(
     env_file: EnvFileOpt = None,
     apply: Annotated[bool, typer.Option("--apply", help="Write the changes. Without it, only list them.")] = False,
 ) -> None:
-    """Give docs without a title or type the metadata found at the top of their text."""
+    """Move front matter at the top of a doc's text into its metadata, for docs with no source."""
     repair_metadata_cmd.run(_resolve(env_file), apply=apply)
 
 
