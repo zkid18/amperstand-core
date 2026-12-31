@@ -42,6 +42,12 @@ def parse_raw_to_message(raw: bytes) -> EmailMessage:
     return email.message_from_bytes(raw, policy=email.policy.default)
 
 
+def sent_at(msg: EmailMessage) -> datetime:
+    """The `Date` header, as `extract_from_message` reads it, without the
+    cost of converting the body."""
+    return _parse_date(str(msg.get("date", "")))
+
+
 def extract_from_message(msg: EmailMessage) -> CapturedContent:
     """Extract content and metadata from an EmailMessage."""
     return _extract_from_message(msg)

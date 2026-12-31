@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from amperstand_core import imap
-from amperstand_core.backend import HTTPBackend
+from amperstand_core.backend import BackendError, HTTPBackend
 from amperstand_core.email_parser import parse_email_bytes
 from amperstand_core.mail_accounts import MailSettings
 from amperstand_core.server.admin_cli.cli import app as admin
@@ -77,19 +77,33 @@ def refuse(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("refused")
 
 
-@pytest.mark.parametrize("answer, later", [
-    (refuse, True),
-    (lambda r: httpx.Response(401), True),
-    (lambda r: httpx.Response(503), True),
-    (lambda r: httpx.Response(422), False),
-    (lambda r: httpx.Response(500), False),
+def raise_(exc: Exception):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc
+    return handler
+
+
+@pytest.mark.parametrize("answer, kind", [
+    (refuse, imap.TryLater),
+    (raise_(httpx.ConnectTimeout("no answer to connect")), imap.TryLater),
+    (lambda r: httpx.Response(401), imap.TryLater),
+    (lambda r: httpx.Response(503), imap.TryLater),
+    (raise_(httpx.ReadTimeout("timed out")), imap.TryMailLater),
+    (raise_(httpx.RemoteProtocolError("server disconnected")), imap.TryMailLater),
+    (raise_(httpx.ReadError("connection reset")), imap.TryMailLater),
+    (lambda r: httpx.Response(500), imap.TryMailLater),
+    (lambda r: httpx.Response(507), imap.TryMailLater),
+    (lambda r: httpx.Response(422), BackendError),
+    (lambda r: httpx.Response(413), BackendError),
 ])
-def test_an_outage_is_told_apart_from_a_mail_that_cannot_be_saved(home: Path, answer, later: bool) -> None:
+def test_an_outage_is_told_apart_from_a_mail_that_cannot_be_saved(home: Path, answer, kind) -> None:
+    """TryLater: the mailbox waits. TryMailLater: this mail waits, without
+    counting toward giving up. Anything else counts."""
     save = cmd.saver(MailSettings(), vault(answer), "main")
     content = parse_email_bytes(mail("One"))
     with pytest.raises(Exception) as err:
         save(content)
-    assert isinstance(err.value, imap.TryLater) is later
+    assert type(err.value) is kind
     assert not MailSettings().is_saved(content.url)
 
 
@@ -147,3 +161,39 @@ def test_mail_watch_needs_accounts_and_a_key(home: Path, monkeypatch: pytest.Mon
     assert CliRunner().invoke(admin, ["mail-watch", "--env-file", "/nonexistent"]).exit_code == 2
     (home / "config.json").unlink()
     assert CliRunner().invoke(admin, ["mail-watch"]).exit_code == 1
+
+
+def test_mailboxes_watched_side_by_side_share_the_saved_list(home: Path) -> None:
+    import threading
+
+    settings = MailSettings()
+
+    def mark(prefix: str) -> None:
+        for i in range(40):
+            settings.mark_saved(f"email://msg-id/{prefix}{i}@x.example")
+
+    threads = [threading.Thread(target=mark, args=(p,)) for p in ("yahoo", "gmail")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    captured = json.loads((home / "state.json").read_text())["captured"]
+    assert len(captured) == 81 and len(set(captured)) == 81  # with "email://old"
+    assert settings.is_saved("email://msg-id/gmail39@x.example")
+
+
+def test_status_lists_mail_given_up_and_how_to_try_again(home: Path) -> None:
+    from amperstand_core.mail_state import MailboxState, now_iso, state_dir
+
+    s = MailboxState.load({"email": "me@work.example", "name": "work", "server": "imap.work.example"},
+                          state_dir())
+    s.last_check_at = now_iso()
+    s.retry = {"7": 2}
+    s.waiting = {"8": {"tries": 1, "next_at": now_iso(), "sent": None, "error": "timed out"}}
+    s.gave_up = 3
+    s.gave_up_mail = {"5": {"sent": "2026-12-30T08:00:00Z", "error": "422 bad title", "at": now_iso()}}
+    s.save()
+    out = CliRunner().invoke(admin, ["mail-status", "--env-file", str(home / "none")]).output
+    assert "not saved     2 to retry (1 waiting on the server), 3 given up" in out
+    assert "given up      mail 5 sent 2026-12-30T08:00:00Z: 422 bad title" in out
+    assert "mail-resync --since 2026-12-30 --account work" in out

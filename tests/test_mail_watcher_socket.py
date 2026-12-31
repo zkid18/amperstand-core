@@ -4,6 +4,7 @@ stops answering without closing the connection."""
 from __future__ import annotations
 
 import imaplib
+import json
 import re
 import socket
 import threading
@@ -21,9 +22,10 @@ class TinyServer(threading.Thread):
     """Just enough IMAP. `mute_first` makes the first connection go silent
     after SELECT, like a NAT or a server that dropped it."""
 
-    def __init__(self, mails: dict[int, bytes], *, mute_first: bool = False) -> None:
+    def __init__(self, mails: dict[int, bytes], *, mute_first: bool = False,
+                 chatter: bool = False) -> None:
         super().__init__(daemon=True)
-        self.mails, self.mute_first = mails, mute_first
+        self.mails, self.mute_first, self.chatter = mails, mute_first, chatter
         self.connections = 0
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -52,6 +54,12 @@ class TinyServer(threading.Thread):
             if self.mute_first and number == 1 and cmd.startswith("NOOP"):
                 time.sleep(60)
                 return
+            if self.chatter and cmd.startswith(("NOOP", "UID")):
+                # What a busy mailbox says unasked: flags changed on a phone,
+                # new mail, several lines at once.
+                send("* 1 FETCH (FLAGS (\\Seen))")
+                send(f"* {len(self.mails)} EXISTS")
+                send("* 1 RECENT")
             if cmd.startswith("CAPABILITY"):
                 send("* CAPABILITY IMAP4REV1 IDLE")
             elif cmd.startswith("SELECT"):
@@ -72,11 +80,13 @@ class TinyServer(threading.Thread):
                 return
 
 
-def _watch_until(server: TinyServer, saved: list[str], count: int, tmp_path: Path) -> None:
+def _watch_until(server: TinyServer, saved: list[str], count: int, tmp_path: Path,
+                 then=lambda content: None) -> None:
     stop = threading.Event()
 
     def on_email(content) -> None:
         saved.append(content.title)
+        then(content)
         if len(saved) >= count:
             stop.set()
 
@@ -101,7 +111,20 @@ def test_speaks_imap(tmp_path: Path) -> None:
     saved: list[str] = []
     _watch_until(server, saved, 2, tmp_path)
     assert saved == ["first", "second"]
-    assert '"last_uid": 9' in next(tmp_path.glob("*.json")).read_text()
+    state = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert (state["last_uid"], state["uidvalidity"]) == (9, 42)
+
+
+def test_lines_the_server_sends_unasked_do_not_lose_mail(tmp_path: Path) -> None:
+    server = TinyServer({3: mail("first")}, chatter=True)
+    saved: list[str] = []
+
+    def more(content) -> None:
+        if content.title == "first":
+            server.mails[4] = mail("second", sender="Other <other@letters.example>")
+
+    _watch_until(server, saved, 2, tmp_path, then=more)
+    assert saved == ["first", "second"]
 
 
 def test_a_connection_that_goes_silent_is_replaced(tmp_path: Path) -> None:
