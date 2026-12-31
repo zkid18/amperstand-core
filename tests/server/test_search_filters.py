@@ -306,3 +306,38 @@ def test_hybrid_answers_a_query_with_no_words_from_vectors(vec_client: TestClien
         data = _search(vec_client, path, q="🚀", **body)
         assert data["results"], path
         assert any("only the vector index" in w for w in data["meta"]["warnings"]), path
+
+
+def test_requests_during_the_first_build_wait_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refilling the keyword index after a schema change makes the first
+    build slow; requests arriving meanwhile must not each build (and load
+    an embedder) of their own."""
+    import threading
+    import time
+
+    from amperstand_core.search import SearchIndexer
+
+    monkeypatch.setenv("AMPERSTAND_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    store_factory.reset_store_cache()
+    builds: list[int] = []
+    real = SearchIndexer.bootstrap
+
+    def slow_bootstrap(self, force: bool = False) -> int:
+        builds.append(1)
+        time.sleep(0.3)
+        return real(self, force=force)
+
+    monkeypatch.setattr(SearchIndexer, "bootstrap", slow_bootstrap)
+    got: list[object] = []
+    threads = [threading.Thread(target=lambda: got.append(store_factory.get_indexers()))
+               for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    store_factory.reset_store_cache()
+    assert len(builds) == 1
+    assert len(got) == 4 and all(g is got[0] for g in got)

@@ -21,12 +21,17 @@ from amperstand_core.search.text import best_passage, query_words, searchable_te
 # the markdown files on its next start.
 SCHEMA_VERSION = 2
 
-_INIT_SQL = """
+_META_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
+)
+"""
 
+# Everything but meta, which says which version they are.
+_TABLES = ("sections", "doc_sections", "doc_info")
+
+_INIT_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5(
     doc_id        UNINDEXED,
     section_path  UNINDEXED,
@@ -74,19 +79,41 @@ class SearchIndex:
         self._init_schema()
 
     def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.executescript(_INIT_SQL)
-            existing = self._conn.execute(
-                "SELECT value FROM meta WHERE key='schema_version'"
-            ).fetchone()
-            if existing is None:
-                self._conn.execute(
-                    "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
-            elif int(existing[0]) != SCHEMA_VERSION:
-                # Version mismatch — drop and rebuild on next bootstrap.
-                self.reset()
+        """Create the tables, or empty an index from another version for a
+        rebuild.
+
+        The version check and the upgrade run in one write transaction: when
+        the server and the vault watcher open an old index at the same moment,
+        the second waits and then finds it upgraded, rather than emptying it
+        again while the first refills it.
+        """
+        conn = self._conn
+        previous, conn.isolation_level = conn.isolation_level, None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(_META_SQL)
+                existing = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()
+                if existing is not None and int(existing[0]) != SCHEMA_VERSION:
+                    for table in _TABLES:
+                        conn.execute(f"DROP TABLE IF EXISTS {table}")
+                    existing = None
+                for statement in _INIT_SQL.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                if existing is None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.isolation_level = previous
 
     # ── writes ──────────────────────────────────────────────────────
 
@@ -307,10 +334,8 @@ class SearchIndex:
 
     def reset(self) -> None:
         with self._conn:
-            self._conn.execute("DROP TABLE IF EXISTS sections")
-            self._conn.execute("DROP TABLE IF EXISTS doc_sections")
-            self._conn.execute("DROP TABLE IF EXISTS doc_info")
-            self._conn.execute("DROP TABLE IF EXISTS meta")
+            for table in (*_TABLES, "meta"):
+                self._conn.execute(f"DROP TABLE IF EXISTS {table}")
         self._init_schema()
 
     def close(self) -> None:

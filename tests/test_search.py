@@ -472,6 +472,49 @@ def test_an_index_from_the_previous_version_is_emptied_for_a_rebuild(tmp_path: P
     assert index.search("text", mode="keyword")[0].doc_id == "d"
 
 
+def test_an_old_index_opened_twice_at_once_is_emptied_once(tmp_path: Path) -> None:
+    """The server and the vault watcher open the old index together. The
+    second must not empty it again while the first refills it."""
+    import sqlite3
+    import threading
+
+    from amperstand_core.search import index as index_module
+
+    path = tmp_path / "search.db"
+    setup = sqlite3.connect(path)
+    setup.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '1');
+        CREATE VIRTUAL TABLE sections USING fts5(doc_id UNINDEXED, section_path UNINDEXED,
+            section_title, section_body, content_hash UNINDEXED);
+        CREATE TABLE doc_sections (doc_id TEXT NOT NULL, rowid INTEGER NOT NULL);
+        CREATE INDEX doc_sections_doc_id ON doc_sections(doc_id);
+        CREATE TABLE doc_info (doc_id TEXT PRIMARY KEY, title TEXT, author TEXT,
+            author_key TEXT NOT NULL DEFAULT '', type TEXT, source TEXT, captured_at TEXT);
+        CREATE INDEX doc_info_captured_at ON doc_info(captured_at);
+    """)
+    setup.close()
+
+    first = sqlite3.connect(path, isolation_level=None)
+    first.execute("BEGIN IMMEDIATE")  # the first process, mid-upgrade
+    opened: dict[str, SearchIndex] = {}
+    second = threading.Thread(target=lambda: opened.setdefault("index", SearchIndex(path)))
+    second.start()
+    time.sleep(0.3)
+    for table in ("sections", "doc_sections", "doc_info"):
+        first.execute(f"DROP TABLE {table}")
+    for statement in index_module._INIT_SQL.split(";"):
+        if statement.strip():
+            first.execute(statement)
+    first.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                  (str(index_module.SCHEMA_VERSION),))
+    first.execute("INSERT INTO doc_sections VALUES ('refilled', 1)")
+    first.execute("COMMIT")
+    second.join(timeout=10)
+    assert not opened["index"].is_empty()
+
+
 def test_is_empty_flips_after_first_upsert(index: SearchIndex) -> None:
     assert index.is_empty()
     index.upsert_doc_sections("d", [_section("A", "alpha")])
